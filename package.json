@@ -1,0 +1,67 @@
+{
+  "name": "streami",
+  "productName": "Streami",
+  "version": "1.0.0",
+  "description": "Stream torrent videos and save them to watch later.",
+  "type": "module",
+  "main": "src/main/main.js",
+  "author": "Streami",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "dist": "electron-builder"
+  },
+  "dependencies": {
+    "mime": "^3.0.0",
+    "parse-torrent": "^11.0.24",
+    "webtorrent": "^3.0.21"
+  },
+  "trustedDependencies": [
+    "electron",
+    "node-datachannel"
+  ],
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "app.streami.desktop",
+    "productName": "Streami",
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor",
+        "to": "vendor"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "AudioVideo",
+      "icon": "assets/icon.png"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "assets/icon.png"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.video",
+      "icon": "assets/icon.png"
+    }
+  }
+}
