@@ -9,8 +9,14 @@ import { fileURLToPath } from 'node:url'
 import WebTorrent from 'webtorrent'
 import parseTorrent from 'parse-torrent'
 import mime from 'mime'
+import { detectSubtitleFormat, isSubtitleFile, languageFromName, languageLabel, normalizeLanguage } from './subtitles.js'
 
 const STATE_VERSION = 1
+const STREAM_READ_AHEAD = 4 * 1024 * 1024
+const STREAM_READ_AHEAD_STEP = 1024 * 1024
+
+const CINEMETA_BASE = 'https://v3-cinemeta.strem.io'
+const OPENSUBTITLES_BASE = 'https://opensubtitles-v3.strem.io'
 
 const STREAMABLE_VIDEO_EXTENSIONS = new Set([
   'mp4', 'm4v', 'webm', 'mov', 'mkv', 'ogv', 'ogm'
@@ -27,7 +33,32 @@ const AUDIO_EXTENSIONS = new Set([
 // Chromium (and therefore Electron) ships no decoder for these audio codecs.
 // Files that use one of them play with silent audio unless the track is
 // converted to AAC first.
-const UNSUPPORTED_AUDIO_CODECS = new Set(['ac3', 'eac3', 'dts', 'dtshd', 'truehd', 'mlp'])
+const DIRECT_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac'])
+const UNSUPPORTED_VIDEO_CODECS = new Set(['hevc', 'mpeg4', 'mpeg2video', 'vc1', 'wmv3', 'h263'])
+
+function needsVideoTranscode (probe, fileName = '') {
+  if (probe?.videoCodec) return UNSUPPORTED_VIDEO_CODECS.has(probe.videoCodec)
+  return /(?:^|[^a-z0-9])(?:x265|h[ ._-]?265|hevc)(?:$|[^a-z0-9])/i.test(fileName)
+}
+
+function needsAudioConversion (probe, fileName) {
+  // Matroska audio support varies between Electron builds. Produce an AAC
+  // MP4 for these files even when the underlying audio codec is familiar.
+  if (!probe) return true
+  if (!probe.audioCodec) return true
+  const extension = extensionOf(fileName)
+  if (extension === 'webm') return !['opus', 'vorbis'].includes(probe.audioCodec)
+  if (['mp4', 'm4v'].includes(extension)) return !['aac', 'mp3'].includes(probe.audioCodec)
+  return true
+}
+
+function needsLocalTranscode (probe, fileName) {
+  // Electron on Linux can play AV1/Opus Matroska directly. Serving the
+  // original file preserves byte ranges and avoids restarting ffmpeg on seek.
+  if (process.platform === 'linux' && extensionOf(fileName) === 'mkv' &&
+      probe?.videoCodec === 'av1' && probe?.audioCodec === 'opus') return false
+  return needsAudioConversion(probe, fileName) || needsVideoTranscode(probe, fileName)
+}
 
 const FFMPEG_BINARY_NAME = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
 const FFMPEG_PLATFORM_DIR = `${process.platform}-${process.arch}`
@@ -124,6 +155,92 @@ function clamp01 (value) {
   return Math.min(1, Math.max(0, value))
 }
 
+function stemOf (name) {
+  return String(name || '').replace(/\.[^.]+$/, '')
+}
+
+function parseEpisodeName (name) {
+  const match = /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,2})(?=[^a-z0-9]|$)/i.exec(String(name || ''))
+  if (!match) return null
+  return { season: Number(match[1]), episode: Number(match[2]) }
+}
+
+function sanitizeFileName (value) {
+  return String(value || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '')
+    .slice(0, 120)
+}
+
+/** "Game of Thrones" + S1E2 + ".mkv" -> "Game of Thrones S01E02.mkv" */
+function episodeFileName (seriesTitle, season, episode, extension = '') {
+  const title = sanitizeFileName(seriesTitle) || 'Episode'
+  const tag = `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
+  return `${title} ${tag}${extension}`
+}
+
+/** Seek offset for a transcode request, clamped to a sane range. */
+function parseStartOffset (value) {
+  const start = Number(value)
+  if (!Number.isFinite(start) || start <= 0) return 0
+  return Math.min(start, 24 * 60 * 60)
+}
+
+function normalizeTitle (value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+const RELEASE_NOISE = /\b(2160p|1080p|720p|480p|4k|uhd|webrip|web|dl|bluray|blu|ray|brrip|bdrip|hdtv|dvdrip|remux|x264|x265|h264|h265|hevc|av1|aac|ac3|eac3|ddp|dd|10bit|8bit|hdr|dv|dolby|vision|atmos|proper|repack|extended|unrated|multi|dual|subs|eng|ita|ger|fre|spa)\b/gi
+
+function firstMarkerIndex (text, regex) {
+  const global = new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : `${regex.flags}g`)
+  let match
+  while ((match = global.exec(text)) !== null) {
+    if (match.index > 0) return match.index
+    global.lastIndex = Math.max(global.lastIndex, 1)
+  }
+  return -1
+}
+
+function titleCandidates (hint) {
+  const text = String(hint || '').replace(/\.[a-z0-9]{2,5}$/i, '')
+  const episodeMatch = /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,2})(?=[^a-z0-9]|$)/i.exec(text) ||
+    /(?:^|[^0-9])(\d{1,2})x(\d{1,2})(?=[^0-9]|$)/i.exec(text)
+  const yearMatch = /(?:^|[^0-9])((?:19|20)\d{2})(?=[^0-9]|$)/.exec(text)
+
+  // Cut the title at the first season/episode/year marker that leaves a title.
+  const cuts = [
+    firstMarkerIndex(text, /(?:^|[^a-z0-9])s\d{1,2}[\s._-]*e\d{1,2}(?=[^a-z0-9]|$)/i),
+    firstMarkerIndex(text, /(?:^|[^0-9])\d{1,2}x\d{1,2}(?=[^0-9]|$)/i),
+    firstMarkerIndex(text, /(?:^|[^a-z0-9])s\d{1,2}(?=[^a-z0-9]|$)/i),
+    firstMarkerIndex(text, /(?:^|[^a-z0-9])e\d{1,2}(?=[^a-z0-9]|$)/i),
+    firstMarkerIndex(text, /(?:^|[^0-9])(?:19|20)\d{2}(?=[^0-9]|$)/)
+  ].filter((index) => index > 0)
+  const cut = cuts.length ? Math.min(...cuts) : text.length
+
+  let title = text.slice(0, cut).replace(/[._]+/g, ' ')
+  title = title
+    .replace(RELEASE_NOISE, ' ')
+    .replace(/\b(s\d{1,2}e\d{1,2}|s\d{1,2}(?:[- ]?s\d{1,2})?|e\d{1,2})\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  return {
+    title,
+    year: yearMatch?.[1] || null,
+    episode: episodeMatch ? { season: Number(episodeMatch[1]), episode: Number(episodeMatch[2]) } : null
+  }
+}
+
+function tokenizeRelease (value) {
+  return new Set(normalizeTitle(value).split(' ').filter((token) => token.length >= 3))
+}
+
 function httpError (statusCode, message) {
   const error = new Error(message)
   error.statusCode = statusCode
@@ -131,7 +248,11 @@ function httpError (statusCode, message) {
 }
 
 /**
- * Parse a single HTTP byte range. Returns null when the range cannot be served.
+ * Parse a single HTTP byte range.
+ * Returns { start, end } when the range can be served, { unsatisfiable: true }
+ * when the range is valid but lies outside the file (the caller should answer
+ * 416), and null when the Range header should be ignored and the full file
+ * served (malformed header, unknown unit, or multiple ranges).
  */
 export function parseRangeHeader (header, size) {
   const match = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim())
@@ -140,36 +261,43 @@ export function parseRangeHeader (header, size) {
   const [, rawStart, rawEnd] = match
   if (rawStart === '' && rawEnd === '') return null
 
-  let start
-  let end
-
   if (rawStart === '') {
     const suffixLength = Number(rawEnd)
-    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) return null
-    start = Math.max(size - suffixLength, 0)
-    end = size - 1
-  } else {
-    start = Number(rawStart)
-    if (!Number.isSafeInteger(start)) return null
-    end = rawEnd === '' ? size - 1 : Math.min(Number(rawEnd), size - 1)
-    if (!Number.isSafeInteger(end) || start >= size || start > end) return null
+    if (!Number.isSafeInteger(suffixLength)) return null
+    if (suffixLength <= 0 || size <= 0) return { unsatisfiable: true }
+    return { start: Math.max(size - suffixLength, 0), end: size - 1 }
   }
 
+  const start = Number(rawStart)
+  if (!Number.isSafeInteger(start)) return null
+  const end = rawEnd === '' ? size - 1 : Math.min(Number(rawEnd), size - 1)
+  if (!Number.isSafeInteger(end)) return null
+  if (start >= size || start > end) return { unsatisfiable: true }
   return { start, end }
 }
 
 export class TorrentService extends EventEmitter {
-  constructor ({ dataDir, downloadDir, appVersion = '1.0.0' }) {
+  constructor ({ dataDir, downloadDir, appVersion = '1.0.0', metadataTimeoutMs = 45000, maxActiveDownloads = 2, fetchImpl = globalThis.fetch }) {
     super()
     this.dataDir = path.resolve(dataDir)
     this.downloadDir = path.resolve(downloadDir)
+    this.metadataTimeoutMs = metadataTimeoutMs
+    this.maxActiveDownloads = Math.max(1, Math.floor(Number(maxActiveDownloads)) || 2)
+    this._fetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch
     this.torrentsDir = path.join(this.dataDir, 'torrents')
     this.transcodesDir = path.join(this.dataDir, 'transcodes')
     this.stateFile = path.join(this.dataDir, 'state.json')
+    this.probeCacheFile = path.join(this.dataDir, 'probe-cache.json')
     this.appVersion = appVersion
     this._ffmpegPath = resolveFfmpegPath()
     this._probeCache = new Map()
+    this._probeStore = new Map()
+    this._probeSaveChain = Promise.resolve()
+    this._subtitleCache = new Map()
+    this._onlineSubtitles = new Map()
     this._transcodeJobs = new Map()
+    this._existsCache = new Map()
+    this._fileProgressCache = new WeakMap()
 
     this.state = { version: STATE_VERSION, downloads: [], library: [] }
     this.sessions = new Map()
@@ -190,13 +318,15 @@ export class TorrentService extends EventEmitter {
     await fs.mkdir(this.torrentsDir, { recursive: true })
     await fs.mkdir(this.transcodesDir, { recursive: true })
     await this._loadState()
+    await this._loadProbeCache()
     this._pruneLibrary()
     await this._startMediaServer()
 
-    // uTP is disabled on purpose: WebTorrent prefers uTP for every IPv4 peer,
-    // and when uTP connections stall the torrent waits out each timeout before
-    // falling back to TCP. Plain TCP connects far more reliably here and keeps
-    // DHT and tracker traffic healthy, so peers and metadata are found quickly.
+    // uTP stays disabled: WebTorrent prefers uTP for every IPv4 peer, and a
+    // failed uTP connect is supposed to be retried over TCP, but measured on
+    // this machine a TCP-only peer never connected at all with uTP on (0 peers
+    // after 20 s) while it connected in ~0.1 s with uTP off. Plain TCP keeps
+    // peer discovery and DHT healthy.
     this.client = new WebTorrent({
       maxConns: 80,
       utp: false,
@@ -206,13 +336,14 @@ export class TorrentService extends EventEmitter {
 
     this._updateTimer = setInterval(() => {
       if (this.sessions.size > 0) this._queueUpdate()
-    }, 500)
+    }, 1000)
 
     for (const record of [...this.state.downloads]) {
       await this._resumeRecord(record)
     }
 
     await this._saveState()
+    this._pumpDownloads()
     this._queueUpdate()
   }
 
@@ -226,6 +357,7 @@ export class TorrentService extends EventEmitter {
     // Never remove data when a saved Library file belongs to the same torrent.
     if (client) {
       for (const session of sessions) {
+        this._clearMetadataTimeout(session)
         if (session.removed || !session.torrent || session.torrent.destroyed) continue
         const hasDownload = Boolean(session.download)
         const hasLibrary = this.state.library.some((entry) => entry.infoHash === session.infoHash)
@@ -273,6 +405,7 @@ export class TorrentService extends EventEmitter {
     }
 
     await this._saveChain.catch(() => {})
+    await this._probeSaveChain.catch(() => {})
   }
 
   // ---------------------------------------------------------------- state store
@@ -316,6 +449,21 @@ export class TorrentService extends EventEmitter {
     this.state.library = kept
   }
 
+  /**
+   * existsSync per Library entry on every snapshot (twice a second while a
+   * torrent is active) is real blocking I/O on the main process. Cache the
+   * result briefly; Library changes go through this service, which
+   * invalidates the entry when it deletes a file.
+   */
+  _fileExists (relativePath) {
+    const cached = this._existsCache.get(relativePath)
+    if (cached && Date.now() - cached.at < 5000) return cached.exists
+    const absolutePath = this._absForRelative(relativePath)
+    const exists = Boolean(absolutePath && existsSync(absolutePath))
+    this._existsCache.set(relativePath, { exists, at: Date.now() })
+    return exists
+  }
+
   _saveState () {
     this._saveChain = this._saveChain.then(async () => {
       try {
@@ -328,6 +476,58 @@ export class TorrentService extends EventEmitter {
       }
     })
     return this._saveChain
+  }
+
+  // Codec probe results never change for the same media, so they are cached
+  // across sessions: replaying a torrent does not need to spawn ffmpeg again.
+
+  async _loadProbeCache () {
+    try {
+      const raw = await fs.readFile(this.probeCacheFile, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      for (const [key, value] of Object.entries(parsed)) {
+        if (!value || typeof value !== 'object' || typeof value.needsAudioTranscode !== 'boolean') continue
+        // Older cache entries predate duration tracking. Probe them again
+        // instead of keeping a permanently unknown playback timeline.
+        if (!Object.hasOwn(value, 'duration')) continue
+        const result = {
+          videoCodec: value.videoCodec || null,
+          audioCodec: value.audioCodec || null,
+          needsAudioTranscode: value.needsAudioTranscode,
+          duration: Number.isFinite(value.duration) ? value.duration : null,
+          subtitles: Array.isArray(value.subtitles) ? value.subtitles : []
+        }
+        this._probeStore.set(key, result)
+        this._probeCache.set(key, Promise.resolve(result))
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') this._logError('could not read probe cache', error)
+    }
+  }
+
+  _rememberProbe (cacheKey, value) {
+    if (!cacheKey || !value) return
+    this._probeStore.delete(cacheKey)
+    this._probeStore.set(cacheKey, value)
+    while (this._probeStore.size > 1000) {
+      const oldest = this._probeStore.keys().next().value
+      this._probeStore.delete(oldest)
+    }
+    this._saveProbeCache()
+  }
+
+  _saveProbeCache () {
+    this._probeSaveChain = this._probeSaveChain.then(async () => {
+      try {
+        await fs.mkdir(this.dataDir, { recursive: true })
+        const tempFile = `${this.probeCacheFile}.${process.pid}.tmp`
+        await fs.writeFile(tempFile, JSON.stringify(Object.fromEntries(this._probeStore)), 'utf8')
+        await fs.rename(tempFile, this.probeCacheFile)
+      } catch (error) {
+        this._logError('could not save probe cache', error)
+      }
+    })
   }
 
   _updateDownloadRecord (session) {
@@ -349,8 +549,10 @@ export class TorrentService extends EventEmitter {
       name: session.name,
       status: download.status,
       startedAt: download.startedAt,
+      queuedAt: download.queuedAt || download.startedAt,
       fileIndices: [...download.fileIndices],
-      filesMeta: download.filesMeta || []
+      filesMeta: download.filesMeta || [],
+      entity: session.entity || null
     }
 
     const index = this.state.downloads.findIndex((item) => item.infoHash === session.infoHash)
@@ -424,7 +626,8 @@ export class TorrentService extends EventEmitter {
         }
 
         const sourceUrl = `${this._mediaBase}/torrent/${session.infoHash}/${fileIndex}`
-        await this._serveTranscodedStream(req, res, sourceUrl)
+        const start = parseStartOffset(url.searchParams.get('start'))
+        await this._serveTranscodedStream(req, res, sourceUrl, null, url.searchParams.get('video') === '1', start)
         return
       }
 
@@ -448,7 +651,29 @@ export class TorrentService extends EventEmitter {
         await this._serveStream(req, res, {
           length: file.length,
           contentType: file.type || 'application/octet-stream',
-          createStream: (options) => file.createReadStream(options)
+          createStream: (options) => this._createTorrentStream(torrent, file, options)
+        })
+        return
+      }
+
+      if (route.startsWith('poster/')) {
+        const id = decodeURIComponent(route.slice('poster/'.length))
+        const entry = this.state.library.find((item) => item.id === id)
+        const posterPath = entry?.posterPath ? this._absForRelative(entry.posterPath) : null
+        if (!posterPath) throw httpError(404, 'Not found.')
+
+        let stat
+        try {
+          stat = await fs.stat(posterPath)
+        } catch {
+          throw httpError(404, 'Not found.')
+        }
+        if (!stat.isFile()) throw httpError(404, 'Not found.')
+
+        await this._serveStream(req, res, {
+          length: stat.size,
+          contentType: mime.getType(posterPath) || 'image/jpeg',
+          createStream: (options) => createReadStream(posterPath, options)
         })
         return
       }
@@ -474,9 +699,11 @@ export class TorrentService extends EventEmitter {
         // copy is cached in transcodes/; later plays use the cached file with
         // full range/seeking support.
         const probe = await this._probeMedia(absolutePath, `local:${entry.id}:${stat.size}:${stat.mtimeMs}`)
-        if (probe?.needsAudioTranscode && this._ffmpegPath) {
-          const cached = this._transcodeCachePath(entry)
-          if (existsSync(cached)) {
+        const convertVideo = needsVideoTranscode(probe, entry.fileName)
+        const start = parseStartOffset(url.searchParams.get('start'))
+        if (needsLocalTranscode(probe, entry.fileName) && this._ffmpegPath) {
+          const cached = this._transcodeCachePath(entry, convertVideo)
+          if (start === 0 && existsSync(cached)) {
             const cachedStat = await fs.stat(cached).catch(() => null)
             if (cachedStat?.isFile()) {
               await this._serveStream(req, res, {
@@ -487,7 +714,7 @@ export class TorrentService extends EventEmitter {
               return
             }
           }
-          await this._serveTranscodedStream(req, res, absolutePath, cached)
+          await this._serveTranscodedStream(req, res, absolutePath, start === 0 ? cached : null, convertVideo, start)
           return
         }
 
@@ -520,6 +747,31 @@ export class TorrentService extends EventEmitter {
     res.end(message)
   }
 
+  _createTorrentStream (torrent, file, { start, end }) {
+    const stream = file.createReadStream({ start, end })
+    if (file.done || !torrent.pieceLength || !file.length) return stream
+
+    let position = start
+    let nextUpdate = start
+    const prioritizeAhead = () => {
+      if (torrent.destroyed || position > end || position < 0) return
+      const first = Math.floor((file.offset + position) / torrent.pieceLength)
+      const lastByte = Math.min(end, position + STREAM_READ_AHEAD - 1)
+      const last = Math.floor((file.offset + lastByte) / torrent.pieceLength)
+      torrent.critical(first, last)
+      nextUpdate = position + STREAM_READ_AHEAD_STEP
+    }
+
+    // WebTorrent normally marks only a couple of pieces critical. Keep a
+    // bounded window ahead of the reader to help slow pieces get replaced.
+    prioritizeAhead()
+    stream.on('data', (chunk) => {
+      position += chunk.length
+      if (position >= nextUpdate) prioritizeAhead()
+    })
+    return stream
+  }
+
   async _serveStream (req, res, { length, contentType, createStream }) {
     if (length === 0) {
       res.writeHead(200, {
@@ -538,7 +790,7 @@ export class TorrentService extends EventEmitter {
 
     if (req.headers.range) {
       const range = parseRangeHeader(req.headers.range, length)
-      if (!range) {
+      if (range?.unsatisfiable) {
         res.writeHead(416, {
           'Content-Range': `bytes */${length}`,
           'Accept-Ranges': 'bytes',
@@ -547,9 +799,13 @@ export class TorrentService extends EventEmitter {
         res.end()
         return
       }
-      start = range.start
-      end = range.end
-      partial = true
+      // A null result means the Range header is malformed or asks for
+      // multiple ranges. Per HTTP, ignore it and send the full file instead.
+      if (range) {
+        start = range.start
+        end = range.end
+        partial = true
+      }
     }
 
     const headers = {
@@ -598,7 +854,7 @@ export class TorrentService extends EventEmitter {
    * Ask ffmpeg what codecs a file uses. Results are cached per file so the
    * player only pays for one probe. Returns null when probing fails.
    */
-  _probeMedia (input, cacheKey) {
+  _probeMedia (input, cacheKey, timeoutMs = cacheKey?.startsWith('torrent:') ? 5000 : 15000) {
     if (cacheKey && this._probeCache.has(cacheKey)) return this._probeCache.get(cacheKey)
 
     const promise = new Promise((resolve) => {
@@ -614,43 +870,77 @@ export class TorrentService extends EventEmitter {
         settled = true
         clearTimeout(timer)
         try { child.kill('SIGKILL') } catch {}
+        if (value) this._rememberProbe(cacheKey, value)
+        // A failed probe must not be cached: the same file may probe fine once
+        // more pieces are available.
+        else if (cacheKey) this._probeCache.delete(cacheKey)
         resolve(value)
       }
 
-      const timer = setTimeout(() => finish(null), 15000)
+      // A remote torrent may take a long time to deliver its headers. Let
+      // playback try the original stream after a short probe, and retry the
+      // probe on the next play if no codec information was obtained.
+      const timer = setTimeout(() => finish(null), timeoutMs)
       child.stderr.on('data', (chunk) => {
         output += chunk.toString()
         if (output.length > 200000) output = output.slice(-100000)
       })
       child.on('error', () => finish(null))
       child.on('close', () => {
-        const streams = [...output.matchAll(/Stream #\d+:\d+[^\n]*?: (Video|Audio): ([a-zA-Z0-9_]+)/g)]
-          .map((match) => ({ kind: match[1].toLowerCase(), codec: match[2].toLowerCase() }))
+        const streams = [...output.matchAll(/Stream #\d+:(\d+)(?:\[[^\]]+\])?(?:\(([^)]+)\))?: (Video|Audio|Subtitle): ([a-zA-Z0-9_]+)/g)]
+          .map((match) => ({
+            index: Number(match[1]),
+            language: match[2] || null,
+            kind: match[3].toLowerCase(),
+            codec: match[4].toLowerCase()
+          }))
         const video = streams.find((stream) => stream.kind === 'video')
         const audio = streams.find((stream) => stream.kind === 'audio')
+        const subtitles = streams
+          .filter((stream) => stream.kind === 'subtitle')
+          .map((stream, ordinal) => ({ ordinal, codec: stream.codec, language: stream.language }))
+        if (!video && !audio && !subtitles.length) return finish(null)
+        const durationMatch = /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(output)
+        const duration = durationMatch
+          ? Number(durationMatch[1]) * 3600 + Number(durationMatch[2]) * 60 + Number(durationMatch[3])
+          : null
         finish({
           videoCodec: video?.codec || null,
           audioCodec: audio?.codec || null,
-          needsAudioTranscode: Boolean(audio && UNSUPPORTED_AUDIO_CODECS.has(audio.codec))
+          needsAudioTranscode: Boolean(audio && !DIRECT_AUDIO_CODECS.has(audio.codec)),
+          duration,
+          subtitles
         })
       })
     })
 
-    if (cacheKey) this._probeCache.set(cacheKey, promise)
+    if (cacheKey) {
+      this._probeCache.set(cacheKey, promise)
+      promise.then((result) => {
+        if (!result && this._probeCache.get(cacheKey) === promise) this._probeCache.delete(cacheKey)
+      })
+    }
     return promise
   }
 
-  _transcodeCachePath (entry) {
+  _transcodeCachePath (entry, video = false) {
     const hash = String(entry.infoHash || 'file').replace(/[^a-z0-9]/gi, '')
-    return path.join(this.transcodesDir, `${hash}-${entry.fileIndex}.mp4`)
+    return path.join(this.transcodesDir, `${hash}-${entry.fileIndex}${video ? '-video' : ''}.mp4`)
   }
 
-  _streamTranscodeArgs (input) {
+  _streamTranscodeArgs (input, video = false, start = 0) {
     return [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
+      ...(start > 0 ? ['-ss', String(start)] : []),
+      '-probesize', '1000000', '-analyzeduration', '1000000',
       '-i', input,
-      '-map', '0:v:0', '-map', '0:a:0?',
-      '-c:v', 'copy',
+      '-map', '0:v:0?', '-map', '0:a:0?',
+      ...(video
+        ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+            '-crf', '23', '-pix_fmt', 'yuv420p',
+            '-vf', "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            '-g', '24']
+        : ['-c:v', 'copy']),
       '-c:a', 'aac', '-b:a', '256k', '-ac', '2',
       '-max_muxing_queue_size', '1024',
       '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
@@ -664,7 +954,7 @@ export class TorrentService extends EventEmitter {
    * the same stream is also saved there (via a temp file) so the next play can
    * use fast range requests.
    */
-  _serveTranscodedStream (req, res, sourceInput, cacheTarget = null) {
+  _serveTranscodedStream (req, res, sourceInput, cacheTarget = null, video = false, start = 0) {
     if (req.method === 'HEAD') {
       res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' })
       res.end()
@@ -672,7 +962,7 @@ export class TorrentService extends EventEmitter {
     }
 
     const ffmpeg = this._ffmpegPath
-    const child = spawn(ffmpeg, this._streamTranscodeArgs(sourceInput), { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(ffmpeg, this._streamTranscodeArgs(sourceInput, video, start), { stdio: ['ignore', 'pipe', 'pipe'] })
 
     let started = false
     let stderr = ''
@@ -776,7 +1066,7 @@ export class TorrentService extends EventEmitter {
 
   // ---------------------------------------------------------------- adding torrents
 
-  async addMagnet (rawMagnet) {
+  async addMagnet (rawMagnet, options = {}) {
     const magnet = String(rawMagnet ?? '').trim()
     if (!magnet) throw new Error('Paste a magnet link first.')
     if (magnet.length > 20000) throw new Error('This magnet link is too long.')
@@ -794,10 +1084,10 @@ export class TorrentService extends EventEmitter {
       throw new Error('This magnet link has no BitTorrent info hash.')
     }
 
-    return this._startSession(parsed, magnet)
+    return this._startSession(parsed, magnet, options?.entity)
   }
 
-  async addTorrentFile (buffer) {
+  async addTorrentFile (buffer, options = {}) {
     const bytes = Buffer.isBuffer(buffer) ? Buffer.from(buffer) : Buffer.from(buffer || [])
     if (bytes.length === 0) throw new Error('This .torrent file is empty.')
     if (bytes.length > 20 * 1024 * 1024) throw new Error('This .torrent file is too large.')
@@ -810,10 +1100,49 @@ export class TorrentService extends EventEmitter {
     }
     if (!parsed?.infoHash) throw new Error('This .torrent file has no info hash.')
 
-    return this._startSession(parsed, bytes)
+    return this._startSession(parsed, bytes, options?.entity)
   }
 
-  async _startSession (parsed, source) {
+  /**
+   * Optional catalog metadata for a torrent, so downloaded files keep their
+   * poster and can be grouped by movie/series in the Library.
+   */
+  _normalizeEntity (entity) {
+    if (!entity || typeof entity !== 'object') return null
+    const id = String(entity.id || '')
+    if (!/^tt\d{5,}$/.test(id)) return null
+    return {
+      id,
+      type: entity.type === 'series' ? 'series' : 'movie',
+      title: String(entity.title || '').slice(0, 200) || null,
+      poster: typeof entity.poster === 'string' && /^https:\/\//i.test(entity.poster)
+        ? entity.poster.slice(0, 500)
+        : null
+    }
+  }
+
+  // Metadata (name, file list) normally arrives within seconds. If no peer
+  // answers at all, stop pretending to load and surface an error the user can
+  // act on instead of an endless spinner. Late metadata still recovers.
+  _armMetadataTimeout (session) {
+    if (!this.metadataTimeoutMs) return
+    this._clearMetadataTimeout(session)
+    session.metadataTimer = setTimeout(() => {
+      session.metadataTimer = null
+      if (session.removed || session.ready || this._destroyed) return
+      session.status = 'error'
+      session.error = 'No peers sent this torrent\'s details in time. Check the link, or try again later.'
+      this._queueUpdate()
+    }, this.metadataTimeoutMs)
+  }
+
+  _clearMetadataTimeout (session) {
+    if (!session.metadataTimer) return
+    clearTimeout(session.metadataTimer)
+    session.metadataTimer = null
+  }
+
+  async _startSession (parsed, source, entity = null) {
     const infoHash = String(parsed.infoHash).toLowerCase()
 
     const existing = this.sessions.get(infoHash)
@@ -829,6 +1158,7 @@ export class TorrentService extends EventEmitter {
       status: 'loading',
       error: null,
       download: null,
+      entity: this._normalizeEntity(entity),
       ready: false,
       fileListeners: false,
       resumeRecord: null,
@@ -847,6 +1177,7 @@ export class TorrentService extends EventEmitter {
       session.torrent = torrent
       torrent.on('error', (error) => this._onTorrentError(session, error))
       torrent.on('warning', (error) => this._log('torrent warning', error?.message))
+      this._armMetadataTimeout(session)
       return { infoHash, existing: false, name: session.name }
     } catch (error) {
       this.sessions.delete(infoHash)
@@ -870,13 +1201,15 @@ export class TorrentService extends EventEmitter {
       error: null,
       download: {
         fileIndices,
-        status: record.status === 'paused' ? 'paused' : 'downloading',
+        status: record.status === 'paused' ? 'paused' : record.status === 'error' ? 'error' : 'queued',
         startedAt: record.startedAt || new Date().toISOString(),
+        queuedAt: record.queuedAt || record.startedAt || new Date().toISOString(),
         filesMeta: Array.isArray(record.filesMeta) ? record.filesMeta : []
       },
       ready: false,
       fileListeners: false,
       resumeRecord: record,
+      entity: this._normalizeEntity(record.entity),
       finalizing: false,
       removed: false
     }
@@ -896,6 +1229,7 @@ export class TorrentService extends EventEmitter {
       session.torrent = torrent
       torrent.on('error', (error) => this._onTorrentError(session, error))
       torrent.on('warning', (error) => this._log('torrent warning', error?.message))
+      this._armMetadataTimeout(session)
     } catch (error) {
       session.status = 'error'
       session.error = cleanMessage(error, 'Could not resume this download.')
@@ -916,8 +1250,10 @@ export class TorrentService extends EventEmitter {
     const torrent = session.torrent
     if (!torrent || torrent.destroyed) return
 
+    this._clearMetadataTimeout(session)
     session.ready = true
     session.name = torrent.name || session.name
+    session.error = null
 
     this._persistTorrentFile(session).catch((error) => this._logError('could not save torrent file', error))
 
@@ -943,10 +1279,12 @@ export class TorrentService extends EventEmitter {
     if (session.download) {
       setImmediate(() => this._checkDownloadComplete(session))
     }
+    this._pumpDownloads()
   }
 
   _onTorrentError (session, error) {
     if (session.removed || this._destroyed) return
+    this._clearMetadataTimeout(session)
     const message = cleanMessage(error, 'The torrent stopped with an error.')
     this._logError(`torrent error (${session.infoHash})`, message)
 
@@ -964,6 +1302,7 @@ export class TorrentService extends EventEmitter {
     }
 
     this._queueUpdate()
+    this._pumpDownloads()
     this.emit('notice', { kind: 'error', message: `Torrent error: ${message}` })
   }
 
@@ -981,6 +1320,7 @@ export class TorrentService extends EventEmitter {
     for (const record of this.state.downloads) record.status = 'error'
     this._saveState()
     this._queueUpdate()
+    this._pumpDownloads()
     this.emit('notice', { kind: 'error', message: `Torrent engine error: ${message}` })
   }
 
@@ -1011,10 +1351,12 @@ export class TorrentService extends EventEmitter {
     if (indices.length === 0) throw new Error('This file is already in your Library.')
 
     if (!session.download) {
+      const now = new Date().toISOString()
       session.download = {
         fileIndices: [],
-        status: 'downloading',
-        startedAt: new Date().toISOString(),
+        status: 'queued',
+        startedAt: now,
+        queuedAt: now,
         filesMeta: []
       }
     }
@@ -1031,7 +1373,9 @@ export class TorrentService extends EventEmitter {
 
     if (added.length > 0) session.finalizing = false
 
-    if (download.status !== 'paused') {
+    if (download.status === 'paused') {
+      session.status = 'paused'
+    } else if (download.status === 'downloading') {
       for (const index of added) {
         try {
           torrent.files[index].select()
@@ -1039,7 +1383,6 @@ export class TorrentService extends EventEmitter {
           this._logError('could not select file', error)
         }
       }
-      download.status = 'downloading'
       session.status = 'downloading'
       if (torrent.paused) {
         try {
@@ -1047,12 +1390,18 @@ export class TorrentService extends EventEmitter {
         } catch {}
       }
     } else {
-      session.status = 'paused'
+      // Queued or errored: (re)join the queue. _pumpDownloads starts it when
+      // a slot is free.
+      download.status = 'queued'
+      download.queuedAt = download.queuedAt || new Date().toISOString()
+      session.error = null
+      session.status = session.ready ? 'queued' : 'loading'
     }
 
     this._updateDownloadRecord(session)
     await this._saveState()
     this._queueUpdate()
+    this._pumpDownloads()
     setImmediate(() => this._checkDownloadComplete(session))
 
     return {
@@ -1060,6 +1409,89 @@ export class TorrentService extends EventEmitter {
       fileIndices: [...download.fileIndices],
       status: download.status
     }
+  }
+
+  // ------------------------------------------------------------ download queue
+
+  _activeDownloadCount () {
+    let count = 0
+    for (const session of this.sessions.values()) {
+      if (session.download?.status === 'downloading') count += 1
+    }
+    return count
+  }
+
+  _queuedSessions () {
+    return [...this.sessions.values()]
+      .filter((session) => session.download?.status === 'queued')
+      .sort((a, b) => String(a.download.queuedAt || '').localeCompare(String(b.download.queuedAt || '')))
+  }
+
+  /**
+   * Start queued downloads while fewer than maxActiveDownloads are running.
+   * Strict FIFO: if the oldest queued torrent's metadata is not available
+   * yet, wait for it instead of letting newer ones jump the queue.
+   */
+  _pumpDownloads () {
+    if (this._destroyed) return
+    let free = this.maxActiveDownloads - this._activeDownloadCount()
+    if (free <= 0) return
+
+    for (const session of this._queuedSessions()) {
+      if (free <= 0) break
+      if (session.removed || session.finalizing) continue
+      const torrent = session.torrent
+      if (!torrent || torrent.destroyed) continue
+      if (!session.ready) break
+      this._activateDownload(session)
+      free -= 1
+    }
+  }
+
+  _activateDownload (session) {
+    const download = session.download
+    const torrent = session.torrent
+    if (!download || !torrent || torrent.destroyed) return
+
+    download.status = 'downloading'
+    session.status = 'downloading'
+    for (const index of download.fileIndices) {
+      try {
+        torrent.files[index]?.select()
+      } catch (error) {
+        this._logError('could not select file', error)
+      }
+    }
+    if (torrent.paused) {
+      try {
+        torrent.resume()
+      } catch {}
+    }
+
+    this._updateDownloadRecord(session)
+    this._saveState()
+    this._queueUpdate()
+    setImmediate(() => this._checkDownloadComplete(session))
+  }
+
+  async retryDownload (infoHash) {
+    const session = this.sessions.get(String(infoHash))
+    if (!session?.download) throw new Error('This download is not active.')
+    if (session.download.status !== 'error') return { status: session.download.status }
+
+    session.error = null
+    session.download.status = 'queued'
+    session.download.queuedAt = new Date().toISOString()
+    session.status = session.ready ? 'queued' : 'loading'
+    if (!session.ready && session.torrent && !session.torrent.destroyed) {
+      this._armMetadataTimeout(session)
+    }
+
+    this._updateDownloadRecord(session)
+    await this._saveState()
+    this._queueUpdate()
+    this._pumpDownloads()
+    return { status: session.download.status }
   }
 
   _applyStoredSelection (session, record) {
@@ -1082,11 +1514,16 @@ export class TorrentService extends EventEmitter {
       return
     }
 
-    const status = record.status === 'paused' ? 'paused' : 'downloading'
+    const status = record.status === 'paused'
+      ? 'paused'
+      : record.status === 'error'
+        ? 'error'
+        : 'queued'
     session.download = {
       fileIndices: indices,
       status,
       startedAt: record.startedAt || new Date().toISOString(),
+      queuedAt: record.queuedAt || record.startedAt || new Date().toISOString(),
       filesMeta: Array.isArray(record.filesMeta) ? record.filesMeta : []
     }
 
@@ -1094,22 +1531,16 @@ export class TorrentService extends EventEmitter {
       // Keep peer discovery alive while paused. A paused WebTorrent torrent
       // discards newly found peers, which would leave Resume with no swarm.
       session.status = 'paused'
+    } else if (status === 'error') {
+      session.status = 'error'
     } else {
-      for (const index of indices) {
-        try {
-          torrent.files[index].select()
-        } catch (error) {
-          this._logError('could not select saved file', error)
-        }
-      }
-      try {
-        torrent.resume()
-      } catch {}
-      session.status = 'downloading'
+      // The queue decides which downloads run; _pumpDownloads selects files.
+      session.status = 'queued'
     }
 
     this._updateDownloadRecord(session)
     this._saveState()
+    this._pumpDownloads()
   }
 
   _checkDownloadComplete (session) {
@@ -1142,6 +1573,7 @@ export class TorrentService extends EventEmitter {
     const download = session.download
     const now = new Date().toISOString()
     const addedEntries = []
+    const posterPath = session.entity ? await this._cacheEntityPoster(session.entity) : null
 
     for (const index of download.fileIndices) {
       const file = torrent.files[index]
@@ -1157,15 +1589,29 @@ export class TorrentService extends EventEmitter {
         continue
       }
 
+      const episode = parseEpisodeName(file.name)
+      const finalPath = session.entity
+        ? await this._renameEpisodeFile(absolutePath, session.entity, episode)
+        : absolutePath
+      const finalName = path.basename(finalPath)
+      const relativePath = path.relative(this.downloadDir, finalPath)
+
       const entry = {
         id: `${session.infoHash}:${index}`,
         infoHash: session.infoHash,
         fileIndex: index,
-        title: displayTitle(file.name),
-        fileName: file.name,
-        relativePath: file.path,
+        title: displayTitle(finalName),
+        fileName: finalName,
+        relativePath,
         size: file.length,
-        mediaType: isVideoFile(file.name) ? 'video' : isAudioFile(file.name) ? 'audio' : 'other',
+        mediaType: isVideoFile(finalName) ? 'video' : isAudioFile(finalName) ? 'audio' : 'other',
+        entityId: session.entity?.id || null,
+        entityType: session.entity?.type || null,
+        entityTitle: session.entity?.title || null,
+        posterUrl: session.entity?.poster || null,
+        posterPath,
+        season: episode?.season ?? null,
+        episode: episode?.episode ?? null,
         addedAt: now
       }
 
@@ -1184,6 +1630,7 @@ export class TorrentService extends EventEmitter {
 
     session.removed = true
     this.sessions.delete(session.infoHash)
+    this._clearMetadataTimeout(session)
     await this._saveState()
 
     if (torrent && !torrent.destroyed && this.client) {
@@ -1200,6 +1647,75 @@ export class TorrentService extends EventEmitter {
       ? `"${addedEntries[0].title}" is saved in your Library.`
       : `${addedEntries.length} files are saved in your Library.`
     this.emit('notice', { kind: 'success', message })
+    this._pumpDownloads()
+  }
+
+  async _uniqueFilePath (desiredPath) {
+    if (!existsSync(desiredPath)) return desiredPath
+    const directory = path.dirname(desiredPath)
+    const extension = path.extname(desiredPath)
+    const base = path.basename(desiredPath, extension)
+    for (let index = 2; index < 100; index += 1) {
+      const candidate = path.join(directory, `${base} (${index})${extension}`)
+      if (!existsSync(candidate)) return candidate
+    }
+    throw new Error('Could not find a free file name for the download.')
+  }
+
+  /**
+   * Rename downloaded episodes to "Series SxxEyy.ext" so packs with names like
+   * "S2E4.mkv" stay readable and sortable.
+   */
+  async _renameEpisodeFile (absolutePath, entity, episode) {
+    if (entity?.type !== 'series' || !entity.title || !episode) return absolutePath
+    const desired = path.join(
+      path.dirname(absolutePath),
+      episodeFileName(entity.title, episode.season, episode.episode, path.extname(absolutePath))
+    )
+    if (desired === absolutePath) return absolutePath
+    try {
+      const target = await this._uniqueFilePath(desired)
+      await fs.rename(absolutePath, target)
+      return target
+    } catch (error) {
+      this._logError('could not rename episode', error)
+      return absolutePath
+    }
+  }
+
+  /**
+   * Save the movie/series poster once in the downloads folder and reuse it for
+   * every episode, so the Library works offline.
+   */
+  async _cacheEntityPoster (entity) {
+    if (!entity?.id || !entity.poster || !this._fetch) return null
+    const directory = path.join(this.downloadDir, '.streami', 'posters')
+    const existing = (await fs.readdir(directory).catch(() => []))
+      .find((name) => name.startsWith(`${entity.id}.`))
+    if (existing) return path.join('.streami', 'posters', existing)
+
+    try {
+      const response = await this._fetch(entity.poster, { headers: { accept: 'image/*' } })
+      if (!response.ok) return null
+      const buffer = Buffer.from(await response.arrayBuffer())
+      if (buffer.length === 0 || buffer.length > 5 * 1024 * 1024) return null
+
+      const type = String(response.headers?.get?.('content-type') || 'image/jpeg').split(';')[0].trim()
+      const extension = type === 'image/webp'
+        ? '.webp'
+        : type === 'image/png'
+          ? '.png'
+          : type === 'image/gif'
+            ? '.gif'
+            : '.jpg'
+      await fs.mkdir(directory, { recursive: true })
+      const fileName = `${entity.id}${extension}`
+      await fs.writeFile(path.join(directory, fileName), buffer)
+      return path.join('.streami', 'posters', fileName)
+    } catch (error) {
+      this._logError('could not save poster', error)
+      return null
+    }
   }
 
   async pauseDownload (infoHash) {
@@ -1227,6 +1743,7 @@ export class TorrentService extends EventEmitter {
     this._updateDownloadRecord(session)
     await this._saveState()
     this._queueUpdate()
+    this._pumpDownloads()
     return { status: 'paused' }
   }
 
@@ -1237,25 +1754,17 @@ export class TorrentService extends EventEmitter {
     if (download.status !== 'paused') return { status: download.status }
     if (session.finalizing) throw new Error('This download is finishing. Try again in a moment.')
 
-    download.status = 'downloading'
-    session.status = 'downloading'
-
-    for (const index of download.fileIndices) {
-      try {
-        session.torrent.files[index]?.select()
-      } catch (error) {
-        this._logError('could not resume file', error)
-      }
-    }
-    try {
-      session.torrent.resume()
-    } catch {}
+    // Resume puts the item back in the queue; _pumpDownloads starts it when a
+    // slot is free.
+    download.status = 'queued'
+    download.queuedAt = new Date().toISOString()
+    session.status = 'queued'
 
     this._updateDownloadRecord(session)
     await this._saveState()
     this._queueUpdate()
-    setImmediate(() => this._checkDownloadComplete(session))
-    return { status: 'downloading' }
+    this._pumpDownloads()
+    return { status: download.status }
   }
 
   async removeTorrent (infoHash) {
@@ -1271,6 +1780,7 @@ export class TorrentService extends EventEmitter {
 
     session.removed = true
     this.sessions.delete(hash)
+    this._clearMetadataTimeout(session)
 
     if (hadDownload) {
       this.state.downloads = this.state.downloads.filter((item) => item.infoHash !== hash)
@@ -1278,6 +1788,10 @@ export class TorrentService extends EventEmitter {
     }
 
     if (torrent && !torrent.destroyed && this.client) {
+      // When a Library entry shares this infoHash the completed files must stay,
+      // so the store is kept. Any partial pieces of other files in the same
+      // torrent are left on disk on purpose: files in a multi-file torrent share
+      // pieces, so deleting them individually could corrupt the saved files.
       try {
         await this.client.remove(torrent, { destroyStore: canDestroyStore })
       } catch (error) {
@@ -1288,6 +1802,7 @@ export class TorrentService extends EventEmitter {
     }
 
     this._queueUpdate()
+    this._pumpDownloads()
     return { removed: true, deletedFiles: canDestroyStore }
   }
 
@@ -1336,14 +1851,27 @@ export class TorrentService extends EventEmitter {
     if (!isMediaFile(file.name)) throw new Error('This file is not a video or audio file.')
 
     const originalUrl = `${this._mediaBase}/torrent/${session.infoHash}/${index}`
-    const probe = await this._probeMedia(originalUrl, `torrent:${session.infoHash}:${index}`)
-    const transcode = Boolean(probe?.needsAudioTranscode && this._ffmpegPath)
+    // A named HEVC release already needs video conversion. Avoid opening a
+    // blocking probe before starting it, but discover its duration in the
+    // background so the player can show remaining time and seek.
+    const namedVideoTranscode = needsVideoTranscode(null, file.name)
+    const probeKey = `torrent:${session.infoHash}:${index}`
+    let probe
+    if (namedVideoTranscode) {
+      probe = this._probeStore.get(probeKey) || null
+      if (!probe) this._probeMedia(originalUrl, probeKey, 20000).catch((error) => this._logError('video probe failed', error))
+    } else {
+      probe = await this._probeMedia(originalUrl, probeKey)
+    }
+    const videoTranscode = needsVideoTranscode(probe, file.name)
+    if (videoTranscode && !this._ffmpegPath) throw new Error('This video needs ffmpeg to play in Streami.')
+    const transcode = Boolean((needsAudioConversion(probe, file.name) || videoTranscode) && this._ffmpegPath)
 
     return {
       infoHash: session.infoHash,
       fileIndex: index,
       url: transcode
-        ? `${this._mediaBase}/transcode/torrent/${session.infoHash}/${index}`
+        ? `${this._mediaBase}/transcode/torrent/${session.infoHash}/${index}${videoTranscode ? '?video=1' : ''}`
         : originalUrl,
       title: displayTitle(file.name),
       fileName: file.name,
@@ -1351,11 +1879,24 @@ export class TorrentService extends EventEmitter {
       type: file.type,
       canPlay: isStreamableVideo(file.name),
       transcode,
-      audioCodec: probe?.audioCodec || null
+      videoTranscode,
+      audioCodec: probe?.audioCodec || null,
+      duration: probe?.duration || null
     }
   }
 
   // ---------------------------------------------------------------- library
+
+  async getLibraryMediaInfo (id) {
+    const entry = this.state.library.find((item) => item.id === String(id))
+    if (!entry) throw new Error('This item is no longer in your Library.')
+    const absolutePath = this._absForRelative(entry.relativePath)
+    if (!absolutePath) throw new Error('This file is unavailable.')
+    const stat = await fs.stat(absolutePath)
+    const probe = await this._probeMedia(absolutePath, `local:${entry.id}:${stat.size}:${stat.mtimeMs}`)
+    const transcode = Boolean(this._ffmpegPath && needsLocalTranscode(probe, entry.fileName))
+    return { duration: probe?.duration || null, transcode }
+  }
 
   async deleteLibraryItem (id) {
     const entry = this.state.library.find((item) => item.id === String(id))
@@ -1373,10 +1914,573 @@ export class TorrentService extends EventEmitter {
     }
 
     this.state.library = this.state.library.filter((item) => item.id !== entry.id)
+    this._existsCache.delete(entry.relativePath)
+    if (entry.posterPath) {
+      const stillUsed = this.state.library.some((item) => item.posterPath === entry.posterPath)
+      const posterAbsolute = this._absForRelative(entry.posterPath)
+      if (!stillUsed && posterAbsolute) await fs.unlink(posterAbsolute).catch(() => {})
+    }
     await fs.unlink(this._transcodeCachePath(entry)).catch(() => {})
+    await fs.unlink(this._transcodeCachePath(entry, true)).catch(() => {})
     await this._saveState()
     this._queueUpdate()
     return { id: entry.id, title: entry.title }
+  }
+
+  // ---------------------------------------------------------------- subtitles
+
+  /**
+   * Subtitle sources for a playing item.
+   * target: { kind: 'torrent', infoHash, fileIndex } | { kind: 'library', id }
+   */
+  async listSubtitles (target) {
+    if (target?.kind === 'torrent') {
+      const session = this._requireReadySession(target.infoHash)
+      const index = Number(target.fileIndex)
+      if (!Number.isInteger(index) || index < 0 || index >= session.torrent.files.length) {
+        throw new Error('This file is not in the torrent.')
+      }
+      return this._listTorrentSubtitles(session.torrent, index)
+    }
+
+    if (target?.kind === 'library') {
+      const entry = this.state.library.find((item) => item.id === String(target.id))
+      if (!entry) throw new Error('This video is not in your Library.')
+      const absolutePath = this._absForRelative(entry.relativePath)
+      if (!absolutePath) throw new Error('The file path is not valid.')
+      return this._listLocalSubtitles(entry, absolutePath)
+    }
+
+    throw new Error('Unknown subtitle source.')
+  }
+
+  /**
+   * Subtitle text as WebVTT for one id returned by listSubtitles (or an
+   * embedded track index).
+   */
+  async loadSubtitle (target, subtitleId) {
+    const id = String(subtitleId || '')
+
+    if (id.startsWith('online:')) {
+      const targetKey = this._targetKey(target)
+      const results = targetKey ? this._onlineSubtitles.get(targetKey) : null
+      const index = Number(id.slice('online:'.length))
+      const result = Number.isInteger(index) ? results?.[index] : null
+      if (!result) throw new Error('That subtitle is no longer available. Search again.')
+      const buffer = await this._fetchSubtitleFile(result.url, 10 * 1024 * 1024)
+      return {
+        label: result.fileName || result.label,
+        language: result.language,
+        vtt: await this._toVtt(buffer, result.fileName || result.label)
+      }
+    }
+
+    if (target?.kind === 'torrent') {
+      const session = this._requireReadySession(target.infoHash)
+      const match = /^file:(\d+)$/.exec(id)
+      if (!match) throw new Error('That subtitle is not available.')
+      const file = session.torrent.files[Number(match[1])]
+      if (!file || !isSubtitleFile(file.name)) throw new Error('That subtitle is not available.')
+      const buffer = await this._readTorrentFile(file, 10 * 1024 * 1024)
+      return {
+        label: file.name,
+        language: languageFromName(file.name)?.code || null,
+        vtt: await this._toVtt(buffer, file.name)
+      }
+    }
+
+    if (target?.kind === 'library') {
+      const entry = this.state.library.find((item) => item.id === String(target.id))
+      if (!entry) throw new Error('This video is not in your Library.')
+      const absolutePath = this._absForRelative(entry.relativePath)
+      if (!absolutePath) throw new Error('The file path is not valid.')
+
+      const embedded = /^embedded:(\d+)$/.exec(id)
+      if (embedded) {
+        const vtt = await this._extractEmbeddedSubtitle(absolutePath, Number(embedded[1]))
+        return { label: `Embedded ${Number(embedded[1]) + 1}`, language: null, vtt }
+      }
+
+      const sidecar = /^sidecar:(.+)$/.exec(id)
+      if (sidecar) {
+        const name = sidecar[1]
+        if (path.basename(name) !== name || !isSubtitleFile(name)) throw new Error('That subtitle is not available.')
+        const filePath = path.join(path.dirname(absolutePath), name)
+        const stat = await fs.stat(filePath).catch(() => null)
+        if (!stat?.isFile()) throw new Error('That subtitle file is missing.')
+        if (stat.size > 10 * 1024 * 1024) throw new Error('That subtitle file is too large.')
+        const buffer = await fs.readFile(filePath)
+        return {
+          label: name,
+          language: languageFromName(name)?.code || null,
+          vtt: await this._toVtt(buffer, name)
+        }
+      }
+    }
+
+    throw new Error('That subtitle is not available.')
+  }
+
+  /** Convert a subtitle file picked from disk into WebVTT. */
+  async subtitleFromFile (filePath, buffer) {    const name = path.basename(String(filePath || 'subtitle'))
+    if (!isSubtitleFile(name)) throw new Error('That is not a subtitle file.')
+    if (!buffer || buffer.length === 0) throw new Error('That subtitle file is empty.')
+    if (buffer.length > 10 * 1024 * 1024) throw new Error('That subtitle file is too large.')
+    return {
+      label: name,
+      language: languageFromName(name)?.code || null,
+      vtt: await this._toVtt(buffer, name)
+    }
+  }
+
+  /**
+   * Save a subtitle next to its video and make sure the video is downloading.
+   * target is the same as for listSubtitles; the subtitle is written as a
+   * WebVTT sidecar so the Library picks it up later.
+   */
+  async downloadWithSubtitle (target, { vtt, language = null } = {}) {
+    const text = typeof vtt === 'string' ? vtt : ''
+    if (!text) throw new Error('Choose a subtitle first.')
+
+    if (target?.kind === 'torrent') {
+      const session = this._requireReadySession(target.infoHash)
+      const index = Number(target.fileIndex)
+      const file = Number.isInteger(index) ? session.torrent.files[index] : null
+      if (!file) throw new Error('This file is not in the torrent.')
+      const absolutePath = this._absForRelative(file.path)
+      if (!absolutePath) throw new Error('The file path is not safe.')
+
+      const subtitlePath = await this._writeSubtitleNextTo(absolutePath, text, language)
+
+      // Start (or keep) the video download; "already saved/selected" is fine.
+      try {
+        await this.downloadFiles(target.infoHash, [index])
+      } catch (error) {
+        if (!/already/i.test(error.message)) throw error
+      }
+      return { subtitlePath, downloading: true }
+    }
+
+    if (target?.kind === 'library') {
+      const entry = this.state.library.find((item) => item.id === String(target.id))
+      if (!entry) throw new Error('This video is not in your Library.')
+      const absolutePath = this._absForRelative(entry.relativePath)
+      if (!absolutePath) throw new Error('The file path is not safe.')
+      const subtitlePath = await this._writeSubtitleNextTo(absolutePath, text, language)
+      return { subtitlePath, downloading: false }
+    }
+
+    throw new Error('Unknown subtitle source.')
+  }
+
+  async _writeSubtitleNextTo (videoPath, text, language) {
+    const base = String(videoPath).replace(/\.[^.]+$/, '')
+    const suffix = language ? `.${String(language).replace(/[^a-z0-9-]/gi, '')}` : '.sub'
+    const subtitlePath = `${base}${suffix}.vtt`
+    await fs.mkdir(path.dirname(subtitlePath), { recursive: true })
+    await fs.writeFile(subtitlePath, text, 'utf8')
+    return subtitlePath
+  }
+
+  _listTorrentSubtitles (torrent, fileIndex) {
+    const videoStem = stemOf(torrent.files[fileIndex]?.name).toLowerCase()
+    const items = []
+
+    torrent.files.forEach((file, index) => {
+      if (!isSubtitleFile(file.name)) return
+      const stem = stemOf(file.name).toLowerCase()
+      const related = Boolean(videoStem && stem && (stem.includes(videoStem) || videoStem.includes(stem)))
+      items.push({
+        id: `file:${index}`,
+        label: file.path,
+        language: languageFromName(file.name)?.code || null,
+        rank: related ? 0 : 1
+      })
+    })
+
+    return items
+      .sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label))
+      .slice(0, 30)
+      .map(({ rank, ...item }) => item)
+  }
+
+  async _listLocalSubtitles (entry, absolutePath) {
+    const items = []
+
+    let stat = null
+    try { stat = await fs.stat(absolutePath) } catch {}
+    if (!stat) return items
+
+    // Shares the probe cache key with playback, so opening the video and
+    // listing its subtitles costs one ffmpeg run.
+    const probe = await this._probeMedia(absolutePath, `local:${entry.id}:${stat.size}:${stat.mtimeMs}`)
+    for (const subtitle of probe?.subtitles || []) {
+      const code = normalizeLanguage(subtitle.language)
+      const label = `Embedded ${subtitle.ordinal + 1}${code ? ` · ${languageLabel(code)}` : ''} (${subtitle.codec})`
+      items.push({ id: `embedded:${subtitle.ordinal}`, label, language: code, rank: 0 })
+    }
+
+    const dir = path.dirname(absolutePath)
+    const videoStem = stemOf(path.basename(absolutePath)).toLowerCase()
+    let names = []
+    try { names = await fs.readdir(dir) } catch {}
+    for (const name of names) {
+      if (!isSubtitleFile(name)) continue
+      const related = stemOf(name).toLowerCase().startsWith(videoStem)
+      items.push({
+        id: `sidecar:${name}`,
+        label: name,
+        language: languageFromName(name)?.code || null,
+        rank: related ? 0 : 2
+      })
+    }
+
+    return items
+      .sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label))
+      .slice(0, 30)
+      .map(({ rank, ...item }) => item)
+  }
+
+  _readTorrentFile (file, limit) {
+    return new Promise((resolve, reject) => {
+      const chunks = []
+      let length = 0
+      let settled = false
+      const stream = file.createReadStream()
+      const finish = (error, value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (error) {
+          try { stream.destroy() } catch {}
+          reject(error)
+        } else {
+          resolve(value)
+        }
+      }
+      const timer = setTimeout(() => finish(new Error('The subtitle file took too long to download.')), 30000)
+      stream.on('data', (chunk) => {
+        length += chunk.length
+        if (length > limit) return finish(new Error('The subtitle file is too large.'))
+        chunks.push(chunk)
+      })
+      stream.on('end', () => finish(null, Buffer.concat(chunks)))
+      stream.on('error', (error) => finish(new Error(cleanMessage(error, 'Could not read the subtitle file.'))))
+    })
+  }
+
+  async _toVtt (buffer, name) {
+    const text = buffer.toString('utf8')
+    const format = detectSubtitleFormat(name, text)
+    if (format === 'vtt') {
+      return /^\s*WEBVTT/.test(text) ? text : `WEBVTT\n\n${text}`
+    }
+    const demuxer = format === 'ass' ? 'ass' : 'srt'
+    return this._runFfmpeg(
+      ['-hide_banner', '-loglevel', 'error', '-f', demuxer, '-i', 'pipe:0', '-f', 'webvtt', 'pipe:1'],
+      buffer,
+      30 * 1024 * 1024,
+      30000
+    )
+  }
+
+  _runFfmpeg (args, input, limit, timeoutMs) {
+    const ffmpeg = this._ffmpegPath
+    if (!ffmpeg) return Promise.reject(new Error('ffmpeg is not available.'))
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(ffmpeg, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+      const chunks = []
+      let length = 0
+      let stderr = ''
+      let settled = false
+
+      const finish = (error, value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try { child.kill('SIGKILL') } catch {}
+        if (error) reject(error)
+        else resolve(value)
+      }
+
+      const timer = setTimeout(() => finish(new Error('Subtitle conversion took too long.')), timeoutMs)
+      child.stdout.on('data', (chunk) => {
+        length += chunk.length
+        if (length > limit) return finish(new Error('The subtitle output is too large.'))
+        chunks.push(chunk)
+      })
+      child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-2000) })
+      child.on('error', () => finish(new Error('ffmpeg is not available.')))
+      child.on('close', (code) => {
+        if (code !== 0) return finish(new Error(stderr.trim() || `ffmpeg exited with code ${code}.`))
+        finish(null, Buffer.concat(chunks).toString('utf8'))
+      })
+      child.stdin.on('error', () => {})
+      child.stdin.end(input)
+    })
+  }
+
+  _extractEmbeddedSubtitle (absolutePath, ordinal) {
+    return fs.stat(absolutePath).then((stat) => {
+      const key = `${absolutePath}:${ordinal}:${stat.size}:${stat.mtimeMs}`
+      const cached = this._subtitleCache.get(key)
+      if (cached) return cached
+
+      const promise = this._runFfmpeg(
+        ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', absolutePath, '-map', `0:s:${ordinal}`, '-f', 'webvtt', 'pipe:1'],
+        Buffer.alloc(0),
+        30 * 1024 * 1024,
+        120000
+      ).catch((error) => {
+        this._subtitleCache.delete(key)
+        throw error
+      })
+
+      this._subtitleCache.set(key, promise)
+      while (this._subtitleCache.size > 30) {
+        this._subtitleCache.delete(this._subtitleCache.keys().next().value)
+      }
+      return promise
+    })
+  }
+
+  // ------------------------------------------------------- online subtitles
+
+  _targetKey (target) {
+    if (target?.kind === 'torrent') return `torrent:${String(target.infoHash)}:${Number(target.fileIndex)}`
+    if (target?.kind === 'library') return `library:${String(target.id)}`
+    return null
+  }
+
+  async _fetchJson (url) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15000)
+    try {
+      const response = await this._fetch(url, {
+        signal: controller.signal,
+        headers: { accept: 'application/json' }
+      })
+      if (!response.ok) throw new Error(`The subtitle service answered with HTTP ${response.status}.`)
+      return await response.json()
+    } catch (error) {
+      if (error?.name === 'AbortError') throw new Error('The subtitle service took too long to answer.')
+      throw new Error(cleanMessage(error, 'Could not reach the subtitle service.'))
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async _fetchSubtitleFile (url, limit) {
+    if (!/^https:\/\//i.test(String(url))) throw new Error('That subtitle link is not valid.')
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 30000)
+    try {
+      const response = await this._fetch(url, {
+        signal: controller.signal,
+        headers: { accept: 'text/plain, application/x-subrip, */*' }
+      })
+      if (!response.ok) throw new Error(`The subtitle file answered with HTTP ${response.status}.`)
+      const buffer = Buffer.from(await response.arrayBuffer())
+      if (buffer.length === 0) throw new Error('The subtitle file is empty.')
+      if (buffer.length > limit) throw new Error('The subtitle file is too large.')
+      return buffer
+    } catch (error) {
+      if (error?.name === 'AbortError') throw new Error('The subtitle download took too long.')
+      throw new Error(cleanMessage(error, 'Could not download the subtitle.'))
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Map a release name to an IMDb id: strip quality/codec noise, search the
+   * matching Cinemeta catalog, and keep the best name + year match. Episode
+   * names ("S01E02") resolve to a series id with the episode appended.
+   */
+  async _resolveOnlineVideoId (hint) {
+    const { title, year, episode } = titleCandidates(hint)
+    if (!title || title.length < 2) return null
+
+    const type = episode ? 'series' : 'movie'
+    const payload = await this._fetchJson(`${CINEMETA_BASE}/catalog/${type}/top/search=${encodeURIComponent(title)}.json`)
+    const metas = Array.isArray(payload?.metas) ? payload.metas : []
+    const wanted = normalizeTitle(title)
+
+    let best = null
+    let bestScore = 0
+    for (const meta of metas) {
+      const id = String(meta?.imdb_id || meta?.id || '')
+      if (!/^tt\d{5,}$/.test(id)) continue
+
+      const name = normalizeTitle(meta?.name)
+      let score = 0
+      if (name === wanted) score += 60
+      else if (name.includes(wanted) || wanted.includes(name)) score += 30
+      else continue
+
+      const metaYear = String(meta?.releaseInfo || meta?.year || '')
+      if (year && metaYear.startsWith(year)) score += 40
+
+      if (score > bestScore) {
+        bestScore = score
+        best = { id, name: String(meta?.name || title) }
+      }
+    }
+
+    if (!best || bestScore < 30) return null
+    return {
+      kind: type,
+      videoId: episode ? `${best.id}:${episode.season}:${episode.episode}` : best.id,
+      title: best.name
+    }
+  }
+
+  /**
+   * Search online subtitles for the playing item and score them: preferred
+   * language first, then release-name matches with the video.
+   */
+  async searchOnlineSubtitles (target, { hint = '', preferredLanguage = 'en' } = {}) {
+    const targetKey = this._targetKey(target)
+    if (!targetKey) throw new Error('Unknown subtitle source.')
+    if (!this._fetch) return { tracks: [], defaultId: null, resolvedTitle: null }
+
+    const resolved = await this._resolveOnlineVideoId(hint)
+    if (!resolved) {
+      this._onlineSubtitles.delete(targetKey)
+      return { tracks: [], defaultId: null, resolvedTitle: null }
+    }
+
+    const payload = await this._fetchJson(`${OPENSUBTITLES_BASE}/subtitles/${resolved.kind}/${resolved.videoId}.json`)
+    const entries = Array.isArray(payload?.subtitles) ? payload.subtitles : []
+    const preferred = normalizeLanguage(preferredLanguage) || 'en'
+    const hintTokens = tokenizeRelease(hint)
+    const results = []
+
+    for (const entry of entries) {
+      if (!entry || typeof entry.url !== 'string' || !/^https:\/\//i.test(entry.url)) continue
+
+      const language = normalizeLanguage(entry.lang)
+      let score = language === preferred ? 100 : language === 'en' ? 40 : 0
+      const subTokens = tokenizeRelease([entry.movieReleaseName, entry.subtitleFileName, entry.releaseGroup, entry.releaseFormat].filter(Boolean).join(' '))
+      let matches = 0
+      for (const token of subTokens) if (hintTokens.has(token)) matches += 1
+      score += Math.min(matches, 10) * 5
+      if (/utf-?8/i.test(String(entry.SubEncoding || ''))) score += 2
+
+      results.push({
+        url: entry.url,
+        fileName: String(entry.subtitleFileName || ''),
+        language,
+        label: `${language ? languageLabel(language) : String(entry.lang || 'Unknown').toUpperCase()}${entry.releaseGroup ? ` · ${entry.releaseGroup}` : ''}${entry.subtitleFileName ? ` · ${entry.subtitleFileName}` : ''}`,
+        score
+      })
+    }
+
+    results.sort((a, b) => b.score - a.score)
+    results.forEach((item, index) => { item.id = `online:${index}` })
+    this._onlineSubtitles.set(targetKey, results)
+    while (this._onlineSubtitles.size > 50) {
+      this._onlineSubtitles.delete(this._onlineSubtitles.keys().next().value)
+    }
+
+    const tracks = results.slice(0, 40).map(({ id, label, language }) => ({ id, label, language }))
+    return { tracks, defaultId: tracks[0]?.id || null, resolvedTitle: resolved.title }
+  }
+
+  // ------------------------------------------------------------------- cache
+
+  async _directoryStats (directory) {
+    let files = 0
+    let bytes = 0
+    let entries = []
+    try {
+      entries = await fs.readdir(directory, { withFileTypes: true })
+    } catch {
+      return { files, bytes }
+    }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue
+      try {
+        const stat = await fs.stat(path.join(directory, entry.name))
+        files += 1
+        bytes += stat.size
+      } catch {}
+    }
+    return { files, bytes }
+  }
+
+  async getCacheInfo () {
+    const transcode = await this._directoryStats(this.transcodesDir)
+
+    let streamTorrents = 0
+    let streamBytes = 0
+    for (const session of this.sessions.values()) {
+      if (session.removed || session.download) continue
+      if (this.state.library.some((entry) => entry.infoHash === session.infoHash)) continue
+      const torrent = session.torrent
+      if (!torrent || torrent.destroyed) continue
+      streamTorrents += 1
+      streamBytes += Number(torrent.downloaded) || 0
+    }
+
+    return {
+      dataPath: this.dataDir,
+      downloadsPath: this.downloadDir,
+      transcode: { files: transcode.files, bytes: transcode.bytes },
+      probe: { entries: this._probeStore.size },
+      stream: { torrents: streamTorrents, bytes: streamBytes }
+    }
+  }
+
+  /**
+   * Remove cached data. target: 'transcode' | 'probe' | 'stream' | 'all'.
+   * keepInfoHash protects the torrent that is currently playing.
+   * Downloads, Library files and saved .torrent files are never touched.
+   */
+  async clearCache (target = 'all', { keepInfoHash = null } = {}) {
+    const clearTranscode = target === 'all' || target === 'transcode'
+    const clearProbe = target === 'all' || target === 'probe'
+    const clearStream = target === 'all' || target === 'stream'
+    if (!clearTranscode && !clearProbe && !clearStream) throw new Error('Unknown cache to clear.')
+
+    if (clearTranscode) {
+      let names = []
+      try { names = await fs.readdir(this.transcodesDir) } catch {}
+      for (const name of names) {
+        await fs.unlink(path.join(this.transcodesDir, name)).catch(() => {})
+      }
+      this._subtitleCache.clear()
+    }
+
+    if (clearProbe) {
+      this._probeCache.clear()
+      this._probeStore.clear()
+      this._onlineSubtitles.clear()
+      await fs.unlink(this.probeCacheFile).catch(() => {})
+    }
+
+    if (clearStream) {
+      for (const session of [...this.sessions.values()]) {
+        if (session.removed || session.download) continue
+        if (session.infoHash === keepInfoHash) continue
+        if (this.state.library.some((entry) => entry.infoHash === session.infoHash)) continue
+        const torrent = session.torrent
+        if (!torrent || torrent.destroyed || !this.client) continue
+
+        session.removed = true
+        this.sessions.delete(session.infoHash)
+        this._clearMetadataTimeout(session)
+        try {
+          await this.client.remove(torrent, { destroyStore: true })
+        } catch (error) {
+          this._logError('could not clear stream cache', error)
+        }
+      }
+    }
+
+    this._queueUpdate()
+    return this.getCacheInfo()
   }
 
   // ---------------------------------------------------------------- snapshot
@@ -1384,14 +2488,17 @@ export class TorrentService extends EventEmitter {
   getSnapshot () {
     const library = this.state.library
       .map((entry) => {
-        const absolutePath = this._absForRelative(entry.relativePath)
-        const exists = Boolean(absolutePath && existsSync(absolutePath))
+        const exists = this._fileExists(entry.relativePath)
         const canPlay = exists && entry.mediaType === 'video' && isStreamableVideo(entry.fileName)
+        const localPoster = entry.posterPath && this._fileExists(entry.posterPath)
+          ? `${this._mediaBase}/poster/${encodeURIComponent(entry.id)}`
+          : null
         return {
           ...entry,
           exists,
           canPlay,
-          url: exists ? `${this._mediaBase}/local/${encodeURIComponent(entry.id)}` : null
+          url: exists ? `${this._mediaBase}/local/${encodeURIComponent(entry.id)}` : null,
+          posterUrl: localPoster || entry.posterUrl || null
         }
       })
       .sort((a, b) => new Date(b.addedAt).getTime() - new Date(a.addedAt).getTime())
@@ -1411,39 +2518,57 @@ export class TorrentService extends EventEmitter {
     }
   }
 
+  _downloadedBytes (file) {
+    if (file.done) return file.length
+    const cached = this._fileProgressCache.get(file)
+    const now = Date.now()
+    if (cached && now - cached.at < 1000) return cached.bytes
+    // WebTorrent calculates file.downloaded by scanning its pieces.
+    const bytes = file.downloaded
+    this._fileProgressCache.set(file, { at: now, bytes })
+    return bytes
+  }
+
   _sessionSnapshot (session) {
     const torrent = session.torrent && !session.torrent.destroyed ? session.torrent : null
     const ready = Boolean(session.ready && torrent && torrent.ready && !session.removed)
+    const download = session.download
+    const selected = new Set(download?.fileIndices || [])
+    const downloaded = new Map()
 
     const files = ready
-      ? torrent.files.map((file, index) => ({
-        index,
-        name: file.name,
-        path: file.path,
-        length: file.length,
-        type: file.type,
-        isVideo: isVideoFile(file.name),
-        isAudio: isAudioFile(file.name),
-        canStream: isStreamableVideo(file.name),
-        progress: clamp01(file.progress),
-        done: Boolean(file.done)
-      }))
+      ? torrent.files.map((file, index) => {
+        const bytes = selected.has(index) ? this._downloadedBytes(file) : (file.done ? file.length : 0)
+        if (selected.has(index)) downloaded.set(index, bytes)
+        return {
+          index,
+          name: file.name,
+          path: file.path,
+          length: file.length,
+          type: file.type,
+          isVideo: isVideoFile(file.name),
+          isAudio: isAudioFile(file.name),
+          canStream: isStreamableVideo(file.name),
+          progress: file.length ? clamp01(bytes / file.length) : 0,
+          done: Boolean(file.done)
+        }
+      })
       : []
 
-    const download = session.download
     let downloadSnapshot = null
 
     if (download) {
       const fileIndices = [...download.fileIndices]
-      const selectedFiles = ready ? fileIndices.map((index) => torrent.files[index]).filter(Boolean) : []
       const meta = download.filesMeta || []
 
       let totalBytes = 0
       let downloadedBytes = 0
       if (ready) {
-        for (const file of selectedFiles) {
+        for (const index of fileIndices) {
+          const file = torrent.files[index]
+          if (!file) continue
           totalBytes += file.length
-          downloadedBytes += file.done ? file.length : file.downloaded
+          downloadedBytes += downloaded.get(index) || 0
         }
       } else {
         totalBytes = meta.reduce((sum, item) => sum + (item.length || 0), 0)
@@ -1460,9 +2585,13 @@ export class TorrentService extends EventEmitter {
       const speed = ready && download.status === 'downloading' ? torrent.downloadSpeed : 0
       const remaining = Math.max(totalBytes - downloadedBytes, 0)
       const etaMs = speed > 0 ? (remaining / speed) * 1000 : null
+      const queuePosition = download.status === 'queued'
+        ? this._queuedSessions().findIndex((item) => item.infoHash === session.infoHash) + 1
+        : null
 
       downloadSnapshot = {
         status: download.status,
+        queuePosition,
         title,
         fileIndices,
         fileCount: fileIndices.length,
@@ -1485,7 +2614,7 @@ export class TorrentService extends EventEmitter {
       ready,
       addedAt: session.addedAt,
       totalLength: ready ? torrent.length : 0,
-      peers: ready ? torrent.numPeers : 0,
+      peers: torrent ? torrent.numPeers : 0,
       files,
       download: downloadSnapshot
     }

@@ -1,5 +1,9 @@
 # Streami — Handoff Notes
 
+> For current architecture, commands, invariants, and known issues, read
+> `AGENTS.md` first. This file is the historical log of earlier fixes and may
+> contain superseded details (for example, the tracker list in section 2).
+
 Date: 2026-12-18
 
 ## 1. Running the app on this machine

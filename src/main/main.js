@@ -1,8 +1,9 @@
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, net, session, shell } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { TorrentService } from './torrent-service.js'
+import { createCatalogService } from './catalog.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const projectRoot = path.resolve(__dirname, '..', '..')
@@ -13,6 +14,7 @@ let mainWindow = null
 let service = null
 let quitting = false
 let downloadDir = null
+let dataDir = null
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
@@ -75,7 +77,17 @@ function registerIpc () {
     return true
   })
 
-  registerHandle('torrent:add-magnet', (magnet) => service.addMagnet(magnet))
+  registerHandle('app:open-data', async () => {
+    await fs.mkdir(dataDir, { recursive: true })
+    const error = await shell.openPath(dataDir)
+    if (error) throw new Error(error)
+    return true
+  })
+
+  registerHandle('cache:info', () => service.getCacheInfo())
+  registerHandle('cache:clear', (target, options) => service.clearCache(target, options))
+
+  registerHandle('torrent:add-magnet', (magnet, options) => service.addMagnet(magnet, options))
 
   registerHandle('torrent:open-file', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -96,8 +108,59 @@ function registerIpc () {
   registerHandle('torrent:download', (infoHash, fileIndices) => service.downloadFiles(infoHash, fileIndices))
   registerHandle('torrent:pause', (infoHash) => service.pauseDownload(infoHash))
   registerHandle('torrent:resume', (infoHash) => service.resumeDownload(infoHash))
+  registerHandle('torrent:retry', (infoHash) => service.retryDownload(infoHash))
   registerHandle('torrent:remove', (infoHash) => service.removeTorrent(infoHash))
   registerHandle('library:delete', (id) => service.deleteLibraryItem(id))
+  registerHandle('library:media-info', (id) => service.getLibraryMediaInfo(id))
+
+  // Allow leaving window fullscreen if the window manager entered it.
+  registerHandle('window:set-fullscreen', (value) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false
+    mainWindow.setFullScreen(Boolean(value))
+    return mainWindow.isFullScreen()
+  })
+
+  registerHandle('subtitle:list', (target) => service.listSubtitles(target))
+  registerHandle('subtitle:search-online', (target, options) => service.searchOnlineSubtitles(target, options))
+  registerHandle('subtitle:load', (target, subtitleId) => service.loadSubtitle(target, subtitleId))
+  registerHandle('subtitle:download-with-video', (target, payload) => service.downloadWithSubtitle(target, payload))
+  registerHandle('subtitle:open-file', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Open a subtitle file',
+      buttonLabel: 'Open subtitle',
+      properties: ['openFile'],
+      filters: [{ name: 'Subtitle files', extensions: ['srt', 'vtt', 'ass', 'ssa'] }]
+    })
+    if (result.canceled || result.filePaths.length === 0) return { canceled: true }
+    const filePath = result.filePaths[0]
+    const buffer = await fs.readFile(filePath)
+    const subtitle = await service.subtitleFromFile(filePath, buffer)
+    return { canceled: false, ...subtitle }
+  })
+  registerHandle('subtitle:save-file', async ({ name, vtt } = {}) => {
+    const text = typeof vtt === 'string' ? vtt : ''
+    if (!text) throw new Error('There is no subtitle to save.')
+    if (text.length > 30 * 1024 * 1024) throw new Error('That subtitle is too large to save.')
+
+    const safeName = path.basename(String(name || 'subtitle.vtt'))
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: 'Save subtitle',
+      defaultPath: safeName.endsWith('.vtt') ? safeName : `${safeName}.vtt`,
+      filters: [{ name: 'WebVTT subtitle', extensions: ['vtt'] }]
+    })
+    if (result.canceled || !result.filePath) return { canceled: true }
+    await fs.writeFile(result.filePath, text, 'utf8')
+    return { canceled: false, filePath: result.filePath }
+  })
+
+  // Catalog browsing talks to public metadata/index services from here, not
+  // from the sandboxed renderer. net.fetch uses Chromium's networking stack,
+  // which handles proxies and IPv6 fallback better than Node's fetch.
+  const catalog = createCatalogService({ fetchImpl: (url, init) => net.fetch(url, init) })
+  registerHandle('catalog:list', (mediaType, catalogId) => catalog.fetchCatalog(mediaType, catalogId))
+  registerHandle('catalog:search', (mediaType, query) => catalog.searchCatalog(mediaType, query))
+  registerHandle('catalog:meta', (mediaType, imdbId) => catalog.fetchMeta(mediaType, imdbId))
+  registerHandle('catalog:streams', (videoId) => catalog.fetchStreams(videoId))
 }
 
 function createWindow () {
@@ -140,6 +203,49 @@ function createWindow () {
     if (isDev) mainWindow.webContents.openDevTools({ mode: 'detach' })
   })
 
+  // Keep the renderer's fullscreen layout in sync with the actual window state,
+  // including when the window manager leaves fullscreen on its own.
+  mainWindow.on('enter-full-screen', () => sendToWindow('window:fullscreen', true))
+  mainWindow.on('leave-full-screen', () => sendToWindow('window:fullscreen', false))
+  let wasWindowFullscreen = false
+  mainWindow.on('enter-html-full-screen', () => {
+    wasWindowFullscreen = mainWindow.isFullScreen()
+    if (!wasWindowFullscreen) mainWindow.setFullScreen(true)
+    sendToWindow('window:fullscreen', true)
+  })
+  mainWindow.on('leave-html-full-screen', () => {
+    if (!wasWindowFullscreen && mainWindow.isFullScreen()) mainWindow.setFullScreen(false)
+    sendToWindow('window:fullscreen', wasWindowFullscreen)
+  })
+
+  // On Linux the Chromium fullscreen control can wait indefinitely for
+  // HTML fullscreen. Use window fullscreen for that native control.
+  if (process.platform === 'linux') {
+    mainWindow.webContents.on('input-event', (_event, input) => {
+      if (input.type !== 'mouseUp' || input.button !== 'left') return
+      const contents = mainWindow?.webContents
+      if (!contents || contents.isDestroyed()) return
+      const zoom = contents.getZoomFactor()
+      const point = { x: input.x / zoom, y: input.y / zoom }
+      contents.executeJavaScript(`(() => {
+        if (document.fullscreenElement) return false
+        const { x, y } = ${JSON.stringify(point)}
+        return [...document.querySelectorAll('video[controls]')].some(video => {
+          const rect = video.getBoundingClientRect()
+          return document.elementFromPoint(x, y) === video &&
+            rect.width > 0 && rect.height > 0 &&
+            x >= rect.right - 112 && x <= rect.right - 64 &&
+            y >= rect.bottom - 80 && y <= rect.bottom - 32
+        })
+      })()`).then((hit) => {
+        if (!hit) return
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setFullScreen(!mainWindow.isFullScreen())
+        }
+      }).catch(() => {})
+    })
+  }
+
   mainWindow.on('closed', () => {
     mainWindow = null
   })
@@ -155,11 +261,13 @@ async function start () {
 
   const directories = resolveDirectories()
   downloadDir = directories.downloadDir
+  dataDir = directories.dataDir
 
   service = new TorrentService({
     dataDir: directories.dataDir,
     downloadDir: directories.downloadDir,
-    appVersion: app.getVersion()
+    appVersion: app.getVersion(),
+    fetchImpl: (url, init) => net.fetch(url, init)
   })
 
   service.on('update', (snapshot) => sendToWindow('state:update', snapshot))
