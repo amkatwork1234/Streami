@@ -92,6 +92,25 @@ async function main () {
     await service.init()
     assert.equal(service.client.utp, false, 'uTP must stay disabled: TCP-only peers never connect with it on')
 
+    // Retrying preserves the session and limits repeated tracker requests.
+    let requests = 0
+    const retrySession = {
+      discoveryStartedAt: Date.now() - 120000,
+      torrent: { numPeers: 0, discovery: { tracker: { update: () => { requests++ } } } }
+    }
+    service.sessions.set('retry-test', retrySession)
+    try {
+      assert.deepEqual(await service.retryPeers('retry-test'), { requested: true })
+      assert.equal(requests, 1)
+      await assert.rejects(() => service.retryPeers('retry-test'), /recently contacted/)
+      retrySession.torrent.numPeers = 1
+      assert.deepEqual(await service.retryPeers('retry-test'), { requested: false, reason: 'connected' })
+      assert.equal(requests, 1)
+    } finally {
+      service.sessions.delete('retry-test')
+    }
+    console.log('ok  peer retry cooldown')
+
     // Read-ahead stays within the requested byte range and moves forward
     // as the player consumes data.
     const windows = []

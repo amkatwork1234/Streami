@@ -109,6 +109,7 @@ function registerIpc () {
   registerHandle('torrent:pause', (infoHash) => service.pauseDownload(infoHash))
   registerHandle('torrent:resume', (infoHash) => service.resumeDownload(infoHash))
   registerHandle('torrent:retry', (infoHash) => service.retryDownload(infoHash))
+  registerHandle('torrent:retry-peers', (infoHash) => service.retryPeers(infoHash))
   registerHandle('torrent:remove', (infoHash) => service.removeTorrent(infoHash))
   registerHandle('library:delete', (id) => service.deleteLibraryItem(id))
   registerHandle('library:media-info', (id) => service.getLibraryMediaInfo(id))
@@ -118,6 +119,24 @@ function registerIpc () {
     if (!mainWindow || mainWindow.isDestroyed()) return false
     mainWindow.setFullScreen(Boolean(value))
     return mainWindow.isFullScreen()
+  })
+
+  registerHandle('window:minimize', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false
+    mainWindow.minimize()
+    return true
+  })
+
+  registerHandle('window:toggle-maximize', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false
+    if (mainWindow.isMaximized()) mainWindow.unmaximize()
+    else mainWindow.maximize()
+    return mainWindow.isMaximized()
+  })
+
+  registerHandle('window:close', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close()
+    return true
   })
 
   registerHandle('subtitle:list', (target) => service.listSubtitles(target))
@@ -171,19 +190,10 @@ function createWindow () {
     minHeight: 700,
     show: false,
     title: 'Streami',
-    backgroundColor: '#0a0c12',
+    backgroundColor: '#f7f7f7',
     icon: path.join(projectRoot, 'assets', 'icon.png'),
     autoHideMenuBar: true,
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
-    ...(isMac
-      ? {}
-      : {
-          titleBarOverlay: {
-            color: '#0a0c12',
-            symbolColor: '#cfd5e4',
-            height: 44
-          }
-        }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,

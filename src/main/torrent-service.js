@@ -14,6 +14,8 @@ import { detectSubtitleFormat, isSubtitleFile, languageFromName, languageLabel, 
 const STATE_VERSION = 1
 const STREAM_READ_AHEAD = 4 * 1024 * 1024
 const STREAM_READ_AHEAD_STEP = 1024 * 1024
+const PEER_RETRY_DELAY_MS = 60 * 1000
+const TRACKER_RETRY_DELAY_MS = 15 * 60 * 1000
 
 const CINEMETA_BASE = 'https://v3-cinemeta.strem.io'
 const OPENSUBTITLES_BASE = 'https://opensubtitles-v3.strem.io'
@@ -1175,6 +1177,7 @@ export class TorrentService extends EventEmitter {
         this._onTorrentReady(session)
       })
       session.torrent = torrent
+      this._watchTrackerAnnounces(session, torrent)
       torrent.on('error', (error) => this._onTorrentError(session, error))
       torrent.on('warning', (error) => this._log('torrent warning', error?.message))
       this._armMetadataTimeout(session)
@@ -1227,6 +1230,7 @@ export class TorrentService extends EventEmitter {
         this._onTorrentReady(session)
       })
       session.torrent = torrent
+      this._watchTrackerAnnounces(session, torrent)
       torrent.on('error', (error) => this._onTorrentError(session, error))
       torrent.on('warning', (error) => this._log('torrent warning', error?.message))
       this._armMetadataTimeout(session)
@@ -1243,6 +1247,41 @@ export class TorrentService extends EventEmitter {
     const data = session.torrent?.torrentFile
     if (!data) return
     await fs.writeFile(target, Buffer.from(data))
+  }
+
+  _watchTrackerAnnounces (session, torrent) {
+    session.discoveryStartedAt = Date.now()
+    torrent.on('trackerAnnounce', () => {
+      session.lastTrackerAnnounce = Date.now()
+    })
+  }
+
+  _peerRetryAt (session) {
+    return Math.max(
+      (session.discoveryStartedAt || 0) + PEER_RETRY_DELAY_MS,
+      session.lastRetryAt ? session.lastRetryAt + TRACKER_RETRY_DELAY_MS : 0,
+      session.lastTrackerAnnounce ? session.lastTrackerAnnounce + TRACKER_RETRY_DELAY_MS : 0
+    )
+  }
+
+  async retryPeers (infoHash) {
+    const session = this.sessions.get(String(infoHash))
+    const torrent = session?.torrent
+    if (!torrent || torrent.destroyed || session.removed) throw new Error('This torrent is unavailable.')
+    if (torrent.numPeers > 0) return { requested: false, reason: 'connected' }
+    const tracker = torrent.discovery?.tracker
+    if (!tracker || typeof tracker.update !== 'function') {
+      throw new Error('Tracker discovery is not ready yet.')
+    }
+    // Give existing announcements time to complete and avoid repeatedly
+    // requesting peers from trackers that have already responded.
+    const next = this._peerRetryAt(session)
+    if (Date.now() < next) {
+      throw new Error(`Trackers were recently contacted. Try again in ${Math.ceil((next - Date.now()) / 60000)} min.`)
+    }
+    tracker.update()
+    session.lastRetryAt = Date.now()
+    return { requested: true }
   }
 
   _onTorrentReady (session) {
@@ -2616,7 +2655,8 @@ export class TorrentService extends EventEmitter {
       totalLength: ready ? torrent.length : 0,
       peers: torrent ? torrent.numPeers : 0,
       files,
-      download: downloadSnapshot
+      download: downloadSnapshot,
+      peerRetryAt: torrent?.discovery?.tracker && !torrent.numPeers ? this._peerRetryAt(session) : null
     }
   }
 

@@ -51,6 +51,7 @@
     autoStream: null,
     playerFilesKey: null,
     scrollToTorrent: null,
+    theme: 'day',
     mse: {
       active: false,
       generation: 0,
@@ -248,6 +249,28 @@
 
   function plural (count, singular, pluralForm = `${singular}s`) {
     return `${count} ${count === 1 ? singular : pluralForm}`
+  }
+
+  function peerCountMarkup (torrent) {
+    return `<span data-peer-hash="${esc(torrent.infoHash)}">${esc(plural(torrent.peers || 0, 'peer'))}</span>`
+  }
+
+  function updateLivePeerCounts (snapshot) {
+    if (!Array.isArray(snapshot.torrents)) return
+    const torrents = new Map(snapshot.torrents.map((torrent) => [torrent.infoHash, torrent]))
+    for (const label of document.querySelectorAll('[data-peer-hash]')) {
+      const torrent = torrents.get(label.dataset.peerHash)
+      if (!torrent) continue
+      const text = plural(torrent.peers || 0, 'peer')
+      if (label.textContent !== text) label.textContent = text
+    }
+    if (state.view === 'discover') updateOptionPeerCounts(snapshot)
+    if (state.pendingStream && state.view === 'player' && state.streamLoaderMode === 'loading') {
+      const torrent = torrents.get(state.pendingStream.infoHash)
+      els.streamLoaderSub.textContent = torrent?.peers
+        ? `Connected to ${plural(torrent.peers, 'peer')}. Checking the video format.`
+        : 'Waiting for peers and checking the video format.'
+    }
   }
 
   function findEntry (id) {
@@ -459,6 +482,10 @@
 
   function applySnapshot (snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return
+
+    // Peer counts can change while playback delays the rest of the UI render.
+    // Update these small labels immediately without rebuilding the player.
+    updateLivePeerCounts(snapshot)
 
     const key = JSON.stringify(snapshot)
     if (key === state.snapshotKey) return
@@ -1293,7 +1320,7 @@
     const subText = torrent.download
       ? 'Checking saved data and looking for peers. Your download continues when the torrent is ready.'
       : peers
-        ? `Connected to ${plural(peers, 'peer')}. Waiting for file details.`
+        ? 'Waiting for file details from a connected peer.'
         : 'Waiting for a peer to provide file details. Some torrents may take longer.'
     return `
       <article class="torrent-card" data-torrent="${esc(torrent.infoHash)}">
@@ -1304,7 +1331,7 @@
               <h2 class="torrent-name">${esc(title)}</h2>
               <span class="status-pill"><span class="pill-dot"></span>Loading</span>
             </div>
-            <div class="torrent-meta"><span>${esc(torrent.infoHash.slice(0, 12))}…</span></div>
+            <div class="torrent-meta"><span>${esc(torrent.infoHash.slice(0, 12))}…</span>${peerCountMarkup(torrent)}</div>
           </div>
           <div class="torrent-head-actions">${removeTorrentButton(torrent)}</div>
         </div>
@@ -1366,7 +1393,6 @@
     const videoCount = torrent.files.filter((file) => file.isVideo).length
     const metaParts = [plural(torrent.files.length, 'file'), formatBytes(torrent.totalLength)]
     if (videoCount > 0) metaParts.push(plural(videoCount, 'video'))
-    metaParts.push(plural(torrent.peers, 'peer'))
 
     let statusPill = '<span class="status-pill is-ready"><span class="pill-dot"></span>Ready</span>'
     if (download) {
@@ -1406,7 +1432,7 @@
               <h2 class="torrent-name">${esc(torrent.name)}</h2>
               ${statusPill}
             </div>
-            <div class="torrent-meta">${metaParts.map((part) => `<span>${esc(part)}</span>`).join('')}</div>
+            <div class="torrent-meta">${metaParts.map((part) => `<span>${esc(part)}</span>`).join('')}${peerCountMarkup(torrent)}</div>
           </div>
           <div class="torrent-head-actions">
             ${downloadAllButton}
@@ -1472,6 +1498,11 @@
       </div>`
   }
 
+  function peerRetryButton (torrent) {
+    if (torrent.peers || !torrent.peerRetryAt || torrent.download?.status !== 'downloading') return ''
+    return `<button class="btn btn-secondary btn-sm" type="button" data-action="retry-peers" data-hash="${esc(torrent.infoHash)}">${icon('retry')}Retry peers</button>`
+  }
+
   function renderDownloadPanel (torrent) {
     const download = torrent.download
     const percent = Math.round(clamp01(download.progress) * 100)
@@ -1499,6 +1530,7 @@
     if (status === 'downloading') {
       stats.push(`<span>${esc(formatSpeed(download.speed))}</span>`)
       if (download.etaMs != null) stats.push(`<span>${esc(formatEta(download.etaMs))} left</span>`)
+      stats.push(peerCountMarkup(torrent))
     } else if (status === 'paused') {
       stats.push('<span>Paused</span>')
     } else if (status === 'error') {
@@ -1511,6 +1543,7 @@
     if (status === 'paused') note = 'Saved data is kept. Resume when you are ready.'
     else if (status === 'error') note = 'The torrent stopped. Retry, or remove it and add the torrent again.'
     else if (status === 'queued') note = 'Starts automatically when an active download finishes.'
+    else if (!torrent.peers && torrent.peerRetryAt) note = 'Waiting for connected peers. You can retry discovery after the cooldown.'
     else note = 'Keep Streami open until this finishes. You can keep streaming meanwhile.'
 
     const sizeText = download.totalLength > 0
@@ -1525,6 +1558,7 @@
     } else if (status === 'error') {
       buttons.push(`<button class="btn btn-primary btn-sm" type="button" data-action="retry-download" data-hash="${esc(torrent.infoHash)}">${icon('retry')}Retry</button>`)
     }
+    buttons.push(peerRetryButton(torrent))
     buttons.push(`<button class="btn btn-quiet btn-sm btn-cancel" type="button" data-action="remove-torrent" data-hash="${esc(torrent.infoHash)}">${status === 'error' ? 'Remove' : 'Cancel'}</button>`)
 
     return `
@@ -1630,7 +1664,6 @@
     if (status === 'downloading') {
       const bits = [formatSpeed(download.speed)]
       if (download.etaMs != null) bits.push(`${formatEta(download.etaMs)} left`)
-      if (download.peers > 0) bits.push(plural(download.peers, 'peer'))
       statsText = bits.join(' · ')
     } else if (status === 'queued') {
       statsText = `Waiting for a free slot${download.queuePosition ? ` · #${download.queuePosition}` : ''}`
@@ -1652,6 +1685,7 @@
     } else if (torrent.ready && status === 'error') {
       buttons.push(`<button class="btn btn-primary btn-sm" type="button" data-action="retry-download" data-hash="${esc(torrent.infoHash)}">${icon('retry')}Retry</button>`)
     }
+    buttons.push(peerRetryButton(torrent))
     buttons.push(`<button class="btn btn-secondary btn-sm" type="button" data-action="goto-torrent" data-hash="${esc(torrent.infoHash)}">View</button>`)
     buttons.push(`<button class="icon-btn danger-hover" type="button" data-action="remove-torrent" data-hash="${esc(torrent.infoHash)}" title="Cancel download" aria-label="Cancel download">${icon('trash')}</button>`)
 
@@ -1669,7 +1703,7 @@
           <div class="dl-card-meta">${metaParts.map((part) => `<span>${esc(part)}</span>`).join('')}</div>
           <div class="progress" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><span style="width: ${percent}%"></span></div>
           <div class="dl-card-foot">
-            <span class="dl-card-stats" title="${esc(statsText)}">${esc(statsText)}</span>
+            <span class="dl-card-stats" title="${esc(statsText)}">${esc(statsText)}${status === 'downloading' ? ` · ${peerCountMarkup(torrent)}` : ''}</span>
             <div class="dl-card-actions">${buttons.join('')}</div>
           </div>
         </div>
@@ -2467,6 +2501,36 @@
     return discover.streams.map(renderTorrentOption).join('')
   }
 
+  function peerCountLabel (torrent) {
+    if (!torrent) return 'Not checked'
+    return `${torrent.peers || 0} connected ${torrent.peers === 1 ? 'peer' : 'peers'}`
+  }
+
+  function discoverEntity () {
+    const discover = state.discover
+    return discover.selected
+      ? {
+          id: discover.selected.id,
+          type: discover.mediaType,
+          title: discover.meta?.name || discover.selected.name,
+          poster: discover.meta?.poster || discover.selected.poster
+        }
+      : null
+  }
+
+  function updateOptionPeerCounts (snapshot) {
+    const torrents = new Map(snapshot.torrents.map((torrent) => [torrent.infoHash, torrent]))
+    for (const label of els.discoverDetail.querySelectorAll('.option-peers[data-hash]')) {
+      const torrent = torrents.get(label.dataset.hash)
+      const text = peerCountLabel(torrent)
+      const caption = label.querySelector('span')
+      if (caption.textContent !== text) caption.textContent = text
+      label.classList.toggle('has-peers', Boolean(torrent?.peers))
+      const check = label.closest('.torrent-option')?.querySelector('[data-action=check-peers]')
+      if (check) check.classList.toggle('hidden', Boolean(torrent))
+    }
+  }
+
   function renderTorrentOption (option, index) {
     const pending = state.pending.has(`load:${option.key}`)
     const qualityClass = option.quality === '4K'
@@ -2476,7 +2540,8 @@
         : option.quality === '720p'
           ? 'is-720'
           : 'is-sd'
-    const seedsClass = option.seeders > 0 ? 'has-seeds' : 'is-dead'
+    const torrent = findTorrent(option.infoHash)
+    const checking = state.pending.has(`check:${option.key}`)
 
     return `
       <article class="torrent-option">
@@ -2486,16 +2551,46 @@
           <div class="option-meta">
             ${option.sizeText ? `<span>${esc(option.sizeText)}</span>` : ''}
             ${option.provider ? `<span>${esc(option.provider)}</span>` : ''}
-            <span class="option-seeds ${seedsClass}"><i></i>${option.seeders} seeders</span>
+            <span class="option-peers${torrent?.peers ? ' has-peers' : ''}" data-hash="${esc(option.infoHash)}"><i></i><span>${esc(peerCountLabel(torrent))}</span></span>
           </div>
         </div>
-        <button class="btn btn-secondary btn-sm" type="button" data-action="load-torrent" data-index="${index}" ${pending ? 'disabled' : ''}>
-          ${pending ? 'Loading…' : `${icon('play')}Load`}
-        </button>
+        <div class="option-actions">
+          <button class="btn btn-secondary btn-sm${torrent ? ' hidden' : ''}" type="button" data-action="check-peers" data-index="${index}" ${checking ? 'disabled' : ''}>
+            ${checking ? 'Checking…' : 'Check peers'}
+          </button>
+          <button class="btn btn-secondary btn-sm" type="button" data-action="load-torrent" data-index="${index}" ${pending ? 'disabled' : ''}>
+            ${pending ? 'Loading…' : `${icon('play')}Load`}
+          </button>
+        </div>
       </article>`
   }
 
   // ---------------------------------------------------------------- settings
+
+  const THEME_KEY = 'streami-theme'
+
+  function applyTheme (theme, { persist = true } = {}) {
+    state.theme = theme === 'night' ? 'night' : 'day'
+    document.body.dataset.theme = state.theme
+    if (persist) {
+      try { localStorage.setItem(THEME_KEY, state.theme) } catch {}
+    }
+    updateThemeToggle()
+  }
+
+  function loadTheme () {
+    let saved = 'day'
+    try { saved = localStorage.getItem(THEME_KEY) || 'day' } catch {}
+    applyTheme(saved, { persist: false })
+  }
+
+  function updateThemeToggle () {
+    const toggle = document.getElementById('theme-toggle')
+    if (!toggle) return
+    for (const button of toggle.querySelectorAll('[data-theme]')) {
+      button.classList.toggle('is-active', button.dataset.theme === state.theme)
+    }
+  }
 
   async function loadCacheInfo () {
     const settings = state.settings
@@ -2790,6 +2885,15 @@
       case 'nav-settings':
         setView('settings')
         break
+      case 'window-minimize':
+        invoke('windowMinimize').catch(() => {})
+        break
+      case 'window-maximize':
+        invoke('windowToggleMaximize').catch(() => {})
+        break
+      case 'window-close':
+        invoke('windowClose').catch(() => {})
+        break
       case 'open-torrent':
         await openTorrentFile()
         break
@@ -2877,6 +2981,19 @@
           target.disabled = true
           try {
             await resumeDownload(target.dataset.hash)
+          } finally {
+            if (target.isConnected) target.disabled = false
+          }
+        }
+        break
+      case 'retry-peers':
+        if (target.dataset.hash) {
+          target.disabled = true
+          try {
+            const result = await invoke('retryPeers', target.dataset.hash)
+            showToast(result.requested ? 'Asked trackers for peers.' : 'Peers are already connected.')
+          } catch (error) {
+            showToast(error.message, 'error')
           } finally {
             if (target.isConnected) target.disabled = false
           }
@@ -2987,6 +3104,25 @@
         }
         break
       }
+      case 'check-peers': {
+        const option = state.discover.streams[Number(target.dataset.index)]
+        if (!option) break
+        const key = `check:${option.key}`
+        if (state.pending.has(key)) break
+        state.pending.add(key)
+        markDiscoverDirty()
+        try {
+          const entity = discoverEntity()
+          await invoke('addMagnet', option.magnet, entity ? { entity } : {})
+          await refreshState()
+        } catch (error) {
+          showToast(error.message, 'error')
+        } finally {
+          state.pending.delete(key)
+          markDiscoverDirty()
+        }
+        break
+      }
       case 'load-torrent': {
         const index = Number(target.dataset.index)
         const option = state.discover.streams[index]
@@ -2996,29 +3132,22 @@
         state.pending.add(key)
         markDiscoverDirty()
         try {
-          const discover = state.discover
-          const entity = discover.selected
-            ? {
-                id: discover.selected.id,
-                type: discover.mediaType,
-                title: discover.meta?.name || discover.selected.name,
-                poster: discover.meta?.poster || discover.selected.poster
-              }
-            : null
+          const entity = discoverEntity()
           const result = await invoke('addMagnet', option.magnet, entity ? { entity } : {})
           showToast(
             result?.existing ? 'This torrent is already open in Stream.' : `Loaded "${option.releaseName}".`,
             result?.existing ? 'info' : 'success'
           )
-          if (!result?.existing && state.discover.mediaType === 'series' && Number.isInteger(option.fileIdx)) {
+          if (state.discover.mediaType === 'series' && Number.isInteger(option.fileIdx)) {
             // Season packs contain many episodes: open the chosen one once the
             // torrent's file list is known.
             state.autoStream = { infoHash: option.infoHash, fileIndex: option.fileIdx }
             checkAutoStream()
-          } else if (!result?.existing) {
-            // Bring the new torrent card into view (it renders on the next
-            // snapshot, so renderBrowseTorrents handles it when present).
+          } else {
+            // Return to the torrent list for both newly loaded and checked options.
+            resetDiscoverDetail(state.discover)
             state.scrollToTorrent = option.infoHash
+            markDiscoverDirty()
             renderBrowseTorrents()
           }
         } catch (error) {
@@ -3031,6 +3160,9 @@
       }
       case 'reload-cache-info':
         loadCacheInfo()
+        break
+      case 'set-theme':
+        if (target.dataset.theme) applyTheme(target.dataset.theme)
         break
       case 'clear-cache': {
         const cacheTarget = target.dataset.target || 'all'
@@ -3237,6 +3369,7 @@
 
   async function init () {
     document.body.dataset.platform = api?.platform || ''
+    loadTheme()
     bindStaticEvents()
     bindVideoEvents()
 
