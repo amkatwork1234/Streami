@@ -120,6 +120,7 @@
     streamSubtitleSave: byId('stream-subtitle-save'),
     streamDownloadSub: byId('stream-download-sub'),
     playerFiles: byId('player-files'),
+    closeToTray: byId('close-to-tray'),
     torrentList: byId('torrent-list'),
     libraryBody: byId('library-body'),
     localVideo: byId('local-video'),
@@ -264,7 +265,6 @@
       const text = plural(torrent.peers || 0, 'peer')
       if (label.textContent !== text) label.textContent = text
     }
-    if (state.view === 'discover') updateOptionPeerCounts(snapshot)
     if (state.pendingStream && state.view === 'player' && state.streamLoaderMode === 'loading') {
       const torrent = torrents.get(state.pendingStream.infoHash)
       els.streamLoaderSub.textContent = torrent?.peers
@@ -453,7 +453,10 @@
     renderCurrentView()
 
     if (next === 'discover') ensureDiscoverLoaded()
-    if (next === 'settings') loadCacheInfo()
+    if (next === 'settings') {
+      loadCacheInfo()
+      loadAppSettings()
+    }
 
     if (next === 'player') {
       els.playbackZone.scrollIntoView({ behavior: 'instant', block: 'start' })
@@ -1014,7 +1017,7 @@
     els.streamTitle.textContent = title
     els.streamTitle.title = title
     els.streamSub.textContent = 'Waiting for the torrent…'
-    els.streamSaveSlot.innerHTML = ''
+    setHtmlIfChanged(els.streamSaveSlot, '')
   }
 
   function renderPlaybackInfo () {
@@ -1033,7 +1036,7 @@
     els.streamSub.textContent = subParts.join(' · ')
 
     if (stream.local) {
-      els.streamSaveSlot.innerHTML = `<span class="saved-state is-done">${icon('check')}In your Library</span>`
+      setHtmlIfChanged(els.streamSaveSlot, `<span class="saved-state is-done">${icon('check')}In your Library</span>`)
       return
     }
 
@@ -1043,18 +1046,18 @@
       const progress = Math.round(clamp01(file ? file.progress : 0) * 100)
       const done = Boolean(file?.done)
       if (download.status === 'error') {
-        els.streamSaveSlot.innerHTML = `<span class="saved-state">${icon('alert')}Download failed</span>`
+        setHtmlIfChanged(els.streamSaveSlot, `<span class="saved-state">${icon('alert')}Download failed</span>`)
       } else if (download.status === 'paused') {
-        els.streamSaveSlot.innerHTML = `<span class="saved-state">${icon('pause')}Download paused</span>`
+        setHtmlIfChanged(els.streamSaveSlot, `<span class="saved-state">${icon('pause')}Download paused</span>`)
       } else if (done) {
-        els.streamSaveSlot.innerHTML = `<span class="saved-state is-done">${icon('check')}Saved to Library</span>`
+        setHtmlIfChanged(els.streamSaveSlot, `<span class="saved-state is-done">${icon('check')}Saved to Library</span>`)
       } else {
-        els.streamSaveSlot.innerHTML = `<span class="saved-state">${icon('download')}Saving… ${progress}%</span>`
+        setHtmlIfChanged(els.streamSaveSlot, `<span class="saved-state">${icon('download')}Saving… ${progress}%</span>`)
       }
       return
     }
 
-    els.streamSaveSlot.innerHTML = `<button class="btn btn-secondary btn-sm" type="button" data-action="download-current">${icon('download')}Save for later</button>`
+    setHtmlIfChanged(els.streamSaveSlot, `<button class="btn btn-secondary btn-sm" type="button" data-action="download-current">${icon('download')}Save for later</button>`)
   }
 
   async function startStream (infoHash, fileIndex) {
@@ -1277,6 +1280,12 @@
     const template = document.createElement('template')
     template.innerHTML = html
     syncListChildren(container, template.content)
+  }
+
+  /** Write HTML only when it changed, so innerHTML churn cannot eat clicks. */
+  function setHtmlIfChanged (element, html) {
+    if (element.innerHTML === html) return
+    element.innerHTML = html
   }
 
   function syncListChildren (parent, source) {
@@ -2501,11 +2510,6 @@
     return discover.streams.map(renderTorrentOption).join('')
   }
 
-  function peerCountLabel (torrent) {
-    if (!torrent) return 'Not checked'
-    return `${torrent.peers || 0} connected ${torrent.peers === 1 ? 'peer' : 'peers'}`
-  }
-
   function discoverEntity () {
     const discover = state.discover
     return discover.selected
@@ -2518,19 +2522,6 @@
       : null
   }
 
-  function updateOptionPeerCounts (snapshot) {
-    const torrents = new Map(snapshot.torrents.map((torrent) => [torrent.infoHash, torrent]))
-    for (const label of els.discoverDetail.querySelectorAll('.option-peers[data-hash]')) {
-      const torrent = torrents.get(label.dataset.hash)
-      const text = peerCountLabel(torrent)
-      const caption = label.querySelector('span')
-      if (caption.textContent !== text) caption.textContent = text
-      label.classList.toggle('has-peers', Boolean(torrent?.peers))
-      const check = label.closest('.torrent-option')?.querySelector('[data-action=check-peers]')
-      if (check) check.classList.toggle('hidden', Boolean(torrent))
-    }
-  }
-
   function renderTorrentOption (option, index) {
     const pending = state.pending.has(`load:${option.key}`)
     const qualityClass = option.quality === '4K'
@@ -2540,8 +2531,7 @@
         : option.quality === '720p'
           ? 'is-720'
           : 'is-sd'
-    const torrent = findTorrent(option.infoHash)
-    const checking = state.pending.has(`check:${option.key}`)
+    const seedsClass = option.seeders > 0 ? 'has-seeds' : 'is-dead'
 
     return `
       <article class="torrent-option">
@@ -2551,13 +2541,10 @@
           <div class="option-meta">
             ${option.sizeText ? `<span>${esc(option.sizeText)}</span>` : ''}
             ${option.provider ? `<span>${esc(option.provider)}</span>` : ''}
-            <span class="option-peers${torrent?.peers ? ' has-peers' : ''}" data-hash="${esc(option.infoHash)}"><i></i><span>${esc(peerCountLabel(torrent))}</span></span>
+            <span class="option-seeds ${seedsClass}"><i></i>${option.seeders} seeders</span>
           </div>
         </div>
         <div class="option-actions">
-          <button class="btn btn-secondary btn-sm${torrent ? ' hidden' : ''}" type="button" data-action="check-peers" data-index="${index}" ${checking ? 'disabled' : ''}>
-            ${checking ? 'Checking…' : 'Check peers'}
-          </button>
           <button class="btn btn-secondary btn-sm" type="button" data-action="load-torrent" data-index="${index}" ${pending ? 'disabled' : ''}>
             ${pending ? 'Loading…' : `${icon('play')}Load`}
           </button>
@@ -2592,8 +2579,14 @@
     }
   }
 
-  async function loadCacheInfo () {
-    const settings = state.settings
+  async function loadAppSettings () {
+    try {
+      const settings = await invoke('getAppSettings')
+      if (els.closeToTray) els.closeToTray.checked = Boolean(settings?.closeToTray)
+    } catch {}
+  }
+
+  async function loadCacheInfo () {    const settings = state.settings
     if (settings.loading) return
     settings.loading = true
     settings.dirty = true
@@ -3104,25 +3097,6 @@
         }
         break
       }
-      case 'check-peers': {
-        const option = state.discover.streams[Number(target.dataset.index)]
-        if (!option) break
-        const key = `check:${option.key}`
-        if (state.pending.has(key)) break
-        state.pending.add(key)
-        markDiscoverDirty()
-        try {
-          const entity = discoverEntity()
-          await invoke('addMagnet', option.magnet, entity ? { entity } : {})
-          await refreshState()
-        } catch (error) {
-          showToast(error.message, 'error')
-        } finally {
-          state.pending.delete(key)
-          markDiscoverDirty()
-        }
-        break
-      }
       case 'load-torrent': {
         const index = Number(target.dataset.index)
         const option = state.discover.streams[index]
@@ -3223,6 +3197,64 @@
     return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable
   }
 
+  const MEDIA_SEEK_STEP = 10
+  const MEDIA_VOLUME_STEP = 0.1
+
+  function activeMediaElement () {
+    if (state.view === 'player' && state.activeStream) return els.streamVideo
+    if (state.view === 'watch' && state.localPlayback) return els.localVideo
+    return null
+  }
+
+  /**
+   * Space: play/pause, Left/Right: seek, Up/Down: volume.
+   * Returns true when the key was handled.
+   */
+  function handleMediaKey (event) {
+    if (state.modal || event.ctrlKey || event.metaKey || event.altKey) return false
+    const video = activeMediaElement()
+    if (!video) return false
+    // Keys are handled here even when the video is focused: the native
+    // controls do not cover M, and preventDefault stops them double-firing.
+    if (isTypingTarget(event.target)) return false
+    if (event.target instanceof Element && event.target.closest('button, a, select, [contenteditable]')) return false
+
+    switch (event.key) {
+      case ' ':
+      case 'Spacebar':
+        event.preventDefault()
+        if (video.paused) video.play().catch(() => {})
+        else video.pause()
+        return true
+      case 'ArrowLeft':
+        event.preventDefault()
+        video.currentTime = Math.max(0, video.currentTime - MEDIA_SEEK_STEP)
+        return true
+      case 'ArrowRight': {
+        event.preventDefault()
+        const duration = Number.isFinite(video.duration) ? video.duration : null
+        const next = video.currentTime + MEDIA_SEEK_STEP
+        video.currentTime = duration ? Math.max(0, Math.min(duration - 0.25, next)) : next
+        return true
+      }
+      case 'ArrowUp':
+        event.preventDefault()
+        video.volume = Math.min(1, Math.round((video.volume + MEDIA_VOLUME_STEP) * 10) / 10)
+        return true
+      case 'ArrowDown':
+        event.preventDefault()
+        video.volume = Math.max(0, Math.round((video.volume - MEDIA_VOLUME_STEP) * 10) / 10)
+        return true
+      case 'm':
+      case 'M':
+        event.preventDefault()
+        video.muted = !video.muted
+        return true
+      default:
+        return false
+    }
+  }
+
   function bindStaticEvents () {
     els.addForm.addEventListener('submit', (event) => {
       event.preventDefault()
@@ -3242,6 +3274,18 @@
 
     els.streamSubtitleSelect.addEventListener('change', () => changeSubtitle('stream', els.streamSubtitleSelect.value))
     els.localSubtitleSelect.addEventListener('change', () => changeSubtitle('local', els.localSubtitleSelect.value))
+
+    els.closeToTray.addEventListener('change', async () => {
+      const wanted = els.closeToTray.checked
+      try {
+        const settings = await invoke('setAppSettings', { closeToTray: wanted })
+        els.closeToTray.checked = Boolean(settings?.closeToTray)
+        if (wanted && !settings?.closeToTray) showToast('The tray is not available on this system.', 'error')
+      } catch (error) {
+        els.closeToTray.checked = !wanted
+        showToast(error.message, 'error')
+      }
+    })
 
     // Remote posters can fail (offline, blocked host); show the fallback art.
     document.addEventListener('error', (event) => {
@@ -3280,6 +3324,8 @@
         return
       }
 
+      if (handleMediaKey(event)) return
+
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'o') {
         if (state.modal) return
         event.preventDefault()
@@ -3302,6 +3348,15 @@
       streamVideo.addEventListener(event, updateStreamRemaining)
       els.localVideo.addEventListener(event, () =>
         updateRemaining(els.localVideo, els.localRemaining, state.localPlayback?.duration || els.localVideo.duration))
+    }
+
+    // Double-click is the usual way to go fullscreen; route it to the app's
+    // working fullscreen instead of the broken native video fullscreen.
+    for (const video of [els.streamVideo, els.localVideo]) {
+      video.addEventListener('dblclick', (event) => {
+        event.preventDefault()
+        toggleFullscreen()
+      })
     }
 
     streamVideo.addEventListener('waiting', () => {

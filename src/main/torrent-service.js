@@ -309,6 +309,7 @@ export class TorrentService extends EventEmitter {
     this._token = crypto.randomBytes(18).toString('hex')
     this._updateTimer = null
     this._updateScheduled = false
+    this._lastUpdateAt = 0
     this._saveChain = Promise.resolve()
     this._destroyed = false
   }
@@ -336,8 +337,14 @@ export class TorrentService extends EventEmitter {
     })
     this.client.on('error', (error) => this._onClientError(error))
 
+    // While data is moving (or metadata is pending) update every second; when
+    // torrents are idle a slower cadence is plenty and saves IPC work.
     this._updateTimer = setInterval(() => {
-      if (this.sessions.size > 0) this._queueUpdate()
+      if (this.sessions.size === 0) return
+      const busy = [...this.sessions.values()].some((session) =>
+        !session.ready || session.download?.status === 'downloading'
+      )
+      if (busy || Date.now() - this._lastUpdateAt >= 4000) this._queueUpdate()
     }, 1000)
 
     for (const record of [...this.state.downloads]) {
@@ -2676,6 +2683,7 @@ export class TorrentService extends EventEmitter {
     setImmediate(() => {
       this._updateScheduled = false
       if (this._destroyed) return
+      this._lastUpdateAt = Date.now()
       this.emit('update', this.getSnapshot())
     })
   }

@@ -30,6 +30,8 @@ contextBridge.exposeInMainWorld('streami', {
   openSubtitleFile: () => ipcRenderer.invoke('subtitle:open-file'),
   saveSubtitleFile: (payload) => ipcRenderer.invoke('subtitle:save-file', payload),
   setFullscreen: (value) => ipcRenderer.invoke('window:set-fullscreen', value),
+  getAppSettings: () => ipcRenderer.invoke('settings:get'),
+  setAppSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
   windowMinimize: () => ipcRenderer.invoke('window:minimize'),
   windowToggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
   windowClose: () => ipcRenderer.invoke('window:close'),

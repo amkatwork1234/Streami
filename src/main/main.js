@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, net, session, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, session, shell, Tray } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +15,9 @@ let service = null
 let quitting = false
 let downloadDir = null
 let dataDir = null
+let tray = null
+let settingsFile = null
+const appSettings = { closeToTray: false }
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
@@ -46,6 +49,62 @@ function sendToWindow (channel, payload) {
   const contents = mainWindow.webContents
   if (contents.isDestroyed()) return
   contents.send(channel, payload)
+}
+
+async function loadSettings () {
+  settingsFile = path.join(dataDir, 'settings.json')
+  try {
+    const parsed = JSON.parse(await fs.readFile(settingsFile, 'utf8'))
+    if (parsed && typeof parsed === 'object') appSettings.closeToTray = parsed.closeToTray === true
+  } catch {}
+}
+
+async function saveSettings () {
+  if (!settingsFile) return
+  try {
+    await fs.mkdir(dataDir, { recursive: true })
+    const tempFile = `${settingsFile}.${process.pid}.tmp`
+    await fs.writeFile(tempFile, JSON.stringify(appSettings, null, 2), 'utf8')
+    await fs.rename(tempFile, settingsFile)
+  } catch (error) {
+    console.error('[streami] could not save settings', error)
+  }
+}
+
+function showMainWindow () {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function updateTray () {
+  if (!appSettings.closeToTray) {
+    if (tray) {
+      tray.destroy()
+      tray = null
+    }
+    return
+  }
+  if (tray) return
+  try {
+    const icon = nativeImage
+      .createFromPath(path.join(projectRoot, 'assets', 'icon.png'))
+      .resize({ width: 22, height: 22 })
+    tray = new Tray(icon)
+    tray.setToolTip('Streami')
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Show Streami', click: () => showMainWindow() },
+      { type: 'separator' },
+      { label: 'Quit', click: () => app.quit() }
+    ]))
+    tray.on('click', () => showMainWindow())
+  } catch (error) {
+    // Without a tray the hidden window could never be reached again.
+    console.error('[streami] tray is not available', error)
+    tray = null
+    appSettings.closeToTray = false
+  }
 }
 
 function cleanError (error, fallback = 'Something went wrong.') {
@@ -86,6 +145,14 @@ function registerIpc () {
 
   registerHandle('cache:info', () => service.getCacheInfo())
   registerHandle('cache:clear', (target, options) => service.clearCache(target, options))
+
+  registerHandle('settings:get', () => ({ closeToTray: appSettings.closeToTray }))
+  registerHandle('settings:set', async (patch) => {
+    if (patch && typeof patch.closeToTray === 'boolean') appSettings.closeToTray = patch.closeToTray
+    updateTray()
+    await saveSettings()
+    return { closeToTray: appSettings.closeToTray }
+  })
 
   registerHandle('torrent:add-magnet', (magnet, options) => service.addMagnet(magnet, options))
 
@@ -260,6 +327,14 @@ function createWindow () {
     mainWindow = null
   })
 
+  // "Close to tray": hide instead of closing when the tray exists, so the app
+  // keeps running (and downloads keep going) until Quit is chosen.
+  mainWindow.on('close', (event) => {
+    if (!appSettings.closeToTray || quitting || !tray) return
+    event.preventDefault()
+    mainWindow.hide()
+  })
+
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'))
 }
 
@@ -272,6 +347,7 @@ async function start () {
   const directories = resolveDirectories()
   downloadDir = directories.downloadDir
   dataDir = directories.dataDir
+  await loadSettings()
 
   service = new TorrentService({
     dataDir: directories.dataDir,
@@ -295,6 +371,7 @@ async function start () {
   }
 
   createWindow()
+  updateTray()
 }
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()

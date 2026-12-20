@@ -92,6 +92,8 @@ Inside `dataDir`:
   first full play of a file whose codecs the built-in player cannot decode.
 - `probe-cache.json`: ffmpeg codec probe results (codecs, duration, subtitle
   streams) keyed by media id, so replaying a file skips the probe.
+- `settings.json`: app preferences from the Settings page (currently
+  `closeToTray`; the theme lives in the renderer's localStorage).
 
 Downloads and partial pieces live under `downloadDir`, using each torrent's
 relative paths. Stream-only torrents (never downloaded/saved) are not saved in
