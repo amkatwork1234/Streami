@@ -48,7 +48,6 @@
       streamSeq: 0,
       dirty: false
     },
-    autoStream: null,
     playerFilesKey: null,
     scrollToTorrent: null,
     theme: 'day',
@@ -530,8 +529,6 @@
       // reconcileStream may have queued a source change for the player zone.
       renderPlaybackZone()
     }
-
-    checkAutoStream()
   }
 
   // ---------------------------------------------------------- stream playback
@@ -2310,24 +2307,6 @@
     markDiscoverDirty()
   }
 
-  function checkAutoStream () {
-    const auto = state.autoStream
-    if (!auto) return
-    const torrent = state.snapshot?.torrents.find((item) => item.infoHash === auto.infoHash)
-    if (!torrent) return
-    if (torrent.status === 'error') {
-      state.autoStream = null
-      return
-    }
-    if (!torrent.ready) return
-    state.autoStream = null
-    if (!torrent.files.some((file) => file.index === auto.fileIndex)) {
-      showToast('The chosen episode is not in this torrent. Pick the file from the list.', 'info')
-      return
-    }
-    startStream(auto.infoHash, auto.fileIndex).catch((error) => showToast(error.message, 'error'))
-  }
-
   function seasonsOf (videos) {
     const seasons = [...new Set((videos || []).map((video) => video.season))]
     return seasons.sort((a, b) => (a === 0 ? Number.MAX_SAFE_INTEGER : a) - (b === 0 ? Number.MAX_SAFE_INTEGER : b))
@@ -3112,18 +3091,12 @@
             result?.existing ? 'This torrent is already open in Stream.' : `Loaded "${option.releaseName}".`,
             result?.existing ? 'info' : 'success'
           )
-          if (state.discover.mediaType === 'series' && Number.isInteger(option.fileIdx)) {
-            // Season packs contain many episodes: open the chosen one once the
-            // torrent's file list is known.
-            state.autoStream = { infoHash: option.infoHash, fileIndex: option.fileIdx }
-            checkAutoStream()
-          } else {
-            // Return to the torrent list for both newly loaded and checked options.
-            resetDiscoverDetail(state.discover)
-            state.scrollToTorrent = option.infoHash
-            markDiscoverDirty()
-            renderBrowseTorrents()
-          }
+          // Always go back to the torrent list: it shows the file list with
+          // Stream/Download per file and "Download all" for season packs.
+          resetDiscoverDetail(state.discover)
+          state.scrollToTorrent = option.infoHash
+          markDiscoverDirty()
+          renderBrowseTorrents()
         } catch (error) {
           showToast(error.message, 'error')
         } finally {

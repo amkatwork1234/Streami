@@ -202,20 +202,32 @@ Environment variables:
   `deleteLibraryItem` deletes the file, its transcode cache, and state entry.
   Stream-only cleanup on exit follows the same "no download and no library"
   rule.
+- **Browse**: catalogs/search and torrent options come from `catalog.js`
+  (Cinemeta + Torrentio). Loading an option, for movies or series, adds the
+  torrent and returns to the active torrent list - it never opens the player.
+  Files are streamed/downloaded individually there, or all at once with
+  "Download all".
 - **Settings / cache**: `getCacheInfo()` reports converted-video, codec-probe,
   and stream-only cache usage; `clearCache(target, { keepInfoHash })` clears
   `transcode` / `probe` / `stream` / `all`. Library files, saved `.torrent`
   files and active downloads are never touched; the playing torrent is
-  protected by `keepInfoHash`.
+  protected by `keepInfoHash`. The page also holds the day/night theme
+  (renderer localStorage) and "Close to tray": when enabled, closing the window
+  hides it and a tray icon (Show / Quit) keeps the app running. That preference
+  is stored in `settings.json`; the option is refused if the system has no
+  tray.
 - **Renderer navigation**: four views: Browse (`view-discover`, the home view:
   catalog, magnet form, active torrent list), Player (`view-player`, torrent
   playback), Library (`view-library`), Watch (`view-watch`). The Player page is
   transient: its nav item only appears while a stream is active, and closing
-  returns to Browse. Fullscreen is manual (F11 or double-click on the video) and
-  is implemented by the app, not by the video element. Playback
+  returns to Browse. Playback
   uses `#stream-video` for torrents (also used for finished Library items) and
   `#local-video` for the Library Watch view. `state.expanded` controls showing
   files past `FILE_PREVIEW_LIMIT` (40).
+- **Player controls**: F11 or double-click toggles fullscreen, Esc exits it;
+  Space plays/pauses, Left/Right seek 10 s, Up/Down change volume, M mutes.
+  Keys are ignored while typing or when a button/select has focus, and act on
+  whichever player is visible (`#stream-video` or `#local-video`).
 - **Fullscreen**: HTML video fullscreen never settles in this Electron/Linux
   setup, so `controlsList="nofullscreen"` hides the native button and the
   players use `window:set-fullscreen` (main calls `BrowserWindow.setFullScreen`)
