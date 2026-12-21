@@ -47,6 +47,11 @@
       <rect x="3" y="5" width="18" height="14" rx="2.5"/>
       <path d="M7.5 5v14M16.5 5v14M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/>
     </symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 9.5h3.5L12 5.5v13L7.5 14.5H4z"/>
+      <path d="M16 9a4 4 0 0 1 0 6"/>
+      <path d="M18.5 6.5a7.5 7.5 0 0 1 0 11"/>
+    </symbol>
     <symbol id="i-window-min" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
       <path d="M6 12h12"/>
     </symbol>
@@ -182,6 +187,11 @@
       <main class="main" id="main">
         <!-- PLAYER -->
         <section class="view hidden" id="view-player" aria-label="Media player">
+          <div class="player-topbar">
+            <button class="back-link" type="button" data-action="close-player">
+              <svg class="icon"><use href="#i-arrow-left"></use></svg>Close player
+            </button>
+          </div>
 
           <div class="playback-zone hidden" id="playback-zone">
             <div class="player-card">
@@ -216,6 +226,11 @@
                 </div>
               </div>
               <div class="subtitle-bar">
+                <div class="audio-group hidden" id="stream-audio-group">
+                  <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-volume"></use></svg>
+                  <label class="subtitle-label" for="stream-audio-select">Audio</label>
+                  <select class="subtitle-select audio-select" id="stream-audio-select"></select>
+                </div>
                 <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-subtitles"></use></svg>
                 <label class="subtitle-label" for="stream-subtitle-select">Subtitles</label>
                 <select class="subtitle-select" id="stream-subtitle-select">
@@ -372,6 +387,47 @@
                 <div class="settings-row-text"><strong>Close to tray</strong><span class="settings-detail">Keep Streami running in the tray when the window is closed.</span></div>
                 <label class="switch">
                   <input type="checkbox" id="close-to-tray">
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+            </section>
+            <section class="settings-card">
+              <div class="section-head"><h2>Playback</h2></div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Simultaneous downloads</strong><span class="settings-detail">How many torrents download at once; the rest wait in the queue.</span></div>
+                <select class="settings-select" id="max-downloads">
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                  <option value="5">5</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Preferred subtitle language</strong><span class="settings-detail">Used to pick the default online subtitle.</span></div>
+                <select class="settings-select" id="subtitle-language">
+                  <option value="">System</option>
+                  <option value="en">English</option>
+                  <option value="es">Spanish</option>
+                  <option value="fr">French</option>
+                  <option value="de">German</option>
+                  <option value="pt">Portuguese</option>
+                  <option value="ru">Russian</option>
+                  <option value="ja">Japanese</option>
+                  <option value="ko">Korean</option>
+                  <option value="zh">Chinese</option>
+                  <option value="hi">Hindi</option>
+                  <option value="tr">Turkish</option>
+                  <option value="nl">Dutch</option>
+                  <option value="pl">Polish</option>
+                  <option value="it">Italian</option>
+                  <option value="ar">Arabic</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Remember volume</strong><span class="settings-detail">Keep the player volume between videos.</span></div>
+                <label class="switch">
+                  <input type="checkbox" id="remember-volume">
                   <span class="switch-track" aria-hidden="true"></span>
                 </label>
               </div>

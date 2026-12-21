@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, session, shell, Tray } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, screen, session, shell, Tray } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -17,7 +17,7 @@ let downloadDir = null
 let dataDir = null
 let tray = null
 let settingsFile = null
-const appSettings = { closeToTray: false }
+const appSettings = { closeToTray: false, maxActiveDownloads: 2, windowBounds: null }
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
@@ -55,7 +55,14 @@ async function loadSettings () {
   settingsFile = path.join(dataDir, 'settings.json')
   try {
     const parsed = JSON.parse(await fs.readFile(settingsFile, 'utf8'))
-    if (parsed && typeof parsed === 'object') appSettings.closeToTray = parsed.closeToTray === true
+    if (!parsed || typeof parsed !== 'object') return
+    appSettings.closeToTray = parsed.closeToTray === true
+    if (Number.isInteger(parsed.maxActiveDownloads)) {
+      appSettings.maxActiveDownloads = Math.max(1, Math.min(5, parsed.maxActiveDownloads))
+    }
+    if (parsed.windowBounds && typeof parsed.windowBounds === 'object') {
+      appSettings.windowBounds = parsed.windowBounds
+    }
   } catch {}
 }
 
@@ -76,6 +83,19 @@ function showMainWindow () {
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
+}
+
+/** Restored bounds must still land on a connected display. */
+function validWindowBounds (bounds) {
+  if (!bounds || typeof bounds !== 'object') return null
+  const { x, y, width, height } = bounds
+  if (![x, y, width, height].every((value) => Number.isFinite(value))) return null
+  if (width < 800 || height < 600) return null
+  const visible = screen.getAllDisplays().some((display) => {
+    const area = display.workArea
+    return x < area.x + area.width && x + width > area.x && y < area.y + area.height && y + height > area.y
+  })
+  return visible ? { x, y, width, height } : null
 }
 
 function updateTray () {
@@ -146,12 +166,25 @@ function registerIpc () {
   registerHandle('cache:info', () => service.getCacheInfo())
   registerHandle('cache:clear', (target, options) => service.clearCache(target, options))
 
-  registerHandle('settings:get', () => ({ closeToTray: appSettings.closeToTray }))
+  registerHandle('settings:get', () => ({
+    closeToTray: appSettings.closeToTray,
+    maxActiveDownloads: appSettings.maxActiveDownloads
+  }))
   registerHandle('settings:set', async (patch) => {
     if (patch && typeof patch.closeToTray === 'boolean') appSettings.closeToTray = patch.closeToTray
+    if (patch && Number.isInteger(patch.maxActiveDownloads)) {
+      appSettings.maxActiveDownloads = Math.max(1, Math.min(5, patch.maxActiveDownloads))
+      if (service) {
+        service.maxActiveDownloads = appSettings.maxActiveDownloads
+        service._pumpDownloads()
+      }
+    }
     updateTray()
     await saveSettings()
-    return { closeToTray: appSettings.closeToTray }
+    return {
+      closeToTray: appSettings.closeToTray,
+      maxActiveDownloads: appSettings.maxActiveDownloads
+    }
   })
 
   registerHandle('torrent:add-magnet', (magnet, options) => service.addMagnet(magnet, options))
@@ -171,7 +204,7 @@ function registerIpc () {
     return { canceled: false, ...added }
   })
 
-  registerHandle('torrent:stream', (infoHash, fileIndex) => service.streamFile(infoHash, fileIndex))
+  registerHandle('torrent:stream', (infoHash, fileIndex, options) => service.streamFile(infoHash, fileIndex, options))
   registerHandle('torrent:download', (infoHash, fileIndices) => service.downloadFiles(infoHash, fileIndices))
   registerHandle('torrent:pause', (infoHash) => service.pauseDownload(infoHash))
   registerHandle('torrent:resume', (infoHash) => service.resumeDownload(infoHash))
@@ -250,9 +283,9 @@ function registerIpc () {
 }
 
 function createWindow () {
+  const savedBounds = validWindowBounds(appSettings.windowBounds)
   mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 880,
+    ...(savedBounds || { width: 1360, height: 880 }),
     minWidth: 1060,
     minHeight: 700,
     show: false,
@@ -335,6 +368,24 @@ function createWindow () {
     mainWindow.hide()
   })
 
+  // Remember the window size/position (not when maximized or fullscreen).
+  let boundsTimer = null
+  const persistBounds = () => {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMaximized() || mainWindow.isFullScreen()) return
+    appSettings.windowBounds = mainWindow.getBounds()
+    saveSettings()
+  }
+  const schedulePersistBounds = () => {
+    clearTimeout(boundsTimer)
+    boundsTimer = setTimeout(persistBounds, 600)
+  }
+  mainWindow.on('resize', schedulePersistBounds)
+  mainWindow.on('move', schedulePersistBounds)
+  mainWindow.on('close', () => {
+    clearTimeout(boundsTimer)
+    persistBounds()
+  })
+
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'))
 }
 
@@ -353,6 +404,7 @@ async function start () {
     dataDir: directories.dataDir,
     downloadDir: directories.downloadDir,
     appVersion: app.getVersion(),
+    maxActiveDownloads: appSettings.maxActiveDownloads,
     fetchImpl: (url, init) => net.fetch(url, init)
   })
 

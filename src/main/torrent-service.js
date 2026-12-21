@@ -190,6 +190,13 @@ function parseStartOffset (value) {
   return Math.min(start, 24 * 60 * 60)
 }
 
+/** Audio stream ordinal for a transcode request (0 = default track). */
+function parseAudioIndex (value) {
+  const index = Number(value)
+  if (!Number.isInteger(index) || index < 0) return 0
+  return Math.min(index, 63)
+}
+
 function normalizeTitle (value) {
   return String(value || '')
     .toLowerCase()
@@ -505,6 +512,7 @@ export class TorrentService extends EventEmitter {
           audioCodec: value.audioCodec || null,
           needsAudioTranscode: value.needsAudioTranscode,
           duration: Number.isFinite(value.duration) ? value.duration : null,
+          audios: Array.isArray(value.audios) ? value.audios : [],
           subtitles: Array.isArray(value.subtitles) ? value.subtitles : []
         }
         this._probeStore.set(key, result)
@@ -636,7 +644,8 @@ export class TorrentService extends EventEmitter {
 
         const sourceUrl = `${this._mediaBase}/torrent/${session.infoHash}/${fileIndex}`
         const start = parseStartOffset(url.searchParams.get('start'))
-        await this._serveTranscodedStream(req, res, sourceUrl, null, url.searchParams.get('video') === '1', start)
+        const audioIndex = parseAudioIndex(url.searchParams.get('audio'))
+        await this._serveTranscodedStream(req, res, sourceUrl, null, url.searchParams.get('video') === '1', start, audioIndex)
         return
       }
 
@@ -723,7 +732,7 @@ export class TorrentService extends EventEmitter {
               return
             }
           }
-          await this._serveTranscodedStream(req, res, absolutePath, start === 0 ? cached : null, convertVideo, start)
+          await this._serveTranscodedStream(req, res, absolutePath, start === 0 ? cached : null, convertVideo, start, parseAudioIndex(url.searchParams.get('audio')))
           return
         }
 
@@ -905,6 +914,9 @@ export class TorrentService extends EventEmitter {
           }))
         const video = streams.find((stream) => stream.kind === 'video')
         const audio = streams.find((stream) => stream.kind === 'audio')
+        const audios = streams
+          .filter((stream) => stream.kind === 'audio')
+          .map((stream, ordinal) => ({ ordinal, codec: stream.codec, language: stream.language }))
         const subtitles = streams
           .filter((stream) => stream.kind === 'subtitle')
           .map((stream, ordinal) => ({ ordinal, codec: stream.codec, language: stream.language }))
@@ -918,6 +930,7 @@ export class TorrentService extends EventEmitter {
           audioCodec: audio?.codec || null,
           needsAudioTranscode: Boolean(audio && !DIRECT_AUDIO_CODECS.has(audio.codec)),
           duration,
+          audios,
           subtitles
         })
       })
@@ -937,13 +950,13 @@ export class TorrentService extends EventEmitter {
     return path.join(this.transcodesDir, `${hash}-${entry.fileIndex}${video ? '-video' : ''}.mp4`)
   }
 
-  _streamTranscodeArgs (input, video = false, start = 0) {
+  _streamTranscodeArgs (input, video = false, start = 0, audioIndex = 0) {
     return [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
       ...(start > 0 ? ['-ss', String(start)] : []),
       '-probesize', '1000000', '-analyzeduration', '1000000',
       '-i', input,
-      '-map', '0:v:0?', '-map', '0:a:0?',
+      '-map', '0:v:0?', '-map', `0:a:${audioIndex}?`,
       ...(video
         ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
             '-crf', '23', '-pix_fmt', 'yuv420p',
@@ -963,7 +976,7 @@ export class TorrentService extends EventEmitter {
    * the same stream is also saved there (via a temp file) so the next play can
    * use fast range requests.
    */
-  _serveTranscodedStream (req, res, sourceInput, cacheTarget = null, video = false, start = 0) {
+  _serveTranscodedStream (req, res, sourceInput, cacheTarget = null, video = false, start = 0, audioIndex = 0) {
     if (req.method === 'HEAD') {
       res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' })
       res.end()
@@ -971,7 +984,7 @@ export class TorrentService extends EventEmitter {
     }
 
     const ffmpeg = this._ffmpegPath
-    const child = spawn(ffmpeg, this._streamTranscodeArgs(sourceInput, video, start), { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(ffmpeg, this._streamTranscodeArgs(sourceInput, video, start, audioIndex), { stdio: ['ignore', 'pipe', 'pipe'] })
 
     let started = false
     let stderr = ''
@@ -1884,7 +1897,7 @@ export class TorrentService extends EventEmitter {
     return session
   }
 
-  async streamFile (infoHash, fileIndex) {
+  async streamFile (infoHash, fileIndex, options = {}) {
     const session = this._requireReadySession(infoHash)
 
     if (session.download?.status === 'paused') {
@@ -1896,6 +1909,7 @@ export class TorrentService extends EventEmitter {
     if (!file) throw new Error('This file is not in the torrent.')
     if (!isMediaFile(file.name)) throw new Error('This file is not a video or audio file.')
 
+    const audioIndex = parseAudioIndex(options?.audioIndex)
     const originalUrl = `${this._mediaBase}/torrent/${session.infoHash}/${index}`
     // A named HEVC release already needs video conversion. Avoid opening a
     // blocking probe before starting it, but discover its duration in the
@@ -1913,11 +1927,25 @@ export class TorrentService extends EventEmitter {
     if (videoTranscode && !this._ffmpegPath) throw new Error('This video needs ffmpeg to play in Streami.')
     const transcode = Boolean((needsAudioConversion(probe, file.name) || videoTranscode) && this._ffmpegPath)
 
+    const audios = (probe?.audios || []).map((track) => {
+      const code = normalizeLanguage(track.language)
+      return {
+        ordinal: track.ordinal,
+        codec: track.codec,
+        language: code,
+        label: `${code ? languageLabel(code) : track.language || 'Unknown'}${track.codec ? ` · ${track.codec}` : ''}`
+      }
+    })
+
+    const params = new URLSearchParams()
+    if (videoTranscode) params.set('video', '1')
+    if (transcode && audioIndex > 0) params.set('audio', String(audioIndex))
+
     return {
       infoHash: session.infoHash,
       fileIndex: index,
       url: transcode
-        ? `${this._mediaBase}/transcode/torrent/${session.infoHash}/${index}${videoTranscode ? '?video=1' : ''}`
+        ? `${this._mediaBase}/transcode/torrent/${session.infoHash}/${index}${params.size ? `?${params}` : ''}`
         : originalUrl,
       title: displayTitle(file.name),
       fileName: file.name,
@@ -1927,6 +1955,8 @@ export class TorrentService extends EventEmitter {
       transcode,
       videoTranscode,
       audioCodec: probe?.audioCodec || null,
+      audioIndex,
+      audios,
       duration: probe?.duration || null
     }
   }

@@ -92,8 +92,9 @@ Inside `dataDir`:
   first full play of a file whose codecs the built-in player cannot decode.
 - `probe-cache.json`: ffmpeg codec probe results (codecs, duration, subtitle
   streams) keyed by media id, so replaying a file skips the probe.
-- `settings.json`: app preferences from the Settings page (currently
-  `closeToTray`; the theme lives in the renderer's localStorage).
+- `settings.json`: app preferences from the Settings page (`closeToTray`,
+  `maxActiveDownloads`, `windowBounds`). The renderer keeps the theme,
+  preferred subtitle language and volume in localStorage.
 
 Downloads and partial pieces live under `downloadDir`, using each torrent's
 relative paths. Stream-only torrents (never downloaded/saved) are not saved in
@@ -177,7 +178,11 @@ Environment variables:
   renderer sets `timestampOffset` because ffmpeg resets timestamps to 0).
   `start > 0` disables the transcode cache write so a partial seek can never be
   stored as the cached file. Direct-play streams (and streams without a probe
-  duration, e.g. named HEVC releases) keep the native `<video>` path.
+  duration yet, e.g. named HEVC releases) keep the native `<video>` path; the
+  renderer retries `streamFile` after playback starts and upgrades to MSE once
+  the background probe has the duration. `streamFile(hash, index,
+  { audioIndex })` picks an audio track (transcode maps `0:a:<n>`); the player
+  lists the probe's audio tracks and restarts at the current position on change.
 - **Downloads**: `downloadFiles(hash, indices)` adds indices to the session's
   download record, calls `file.select()` for each, and saves state. Completion
   is detected by `file.on('done')` → `_checkDownloadComplete` →
@@ -215,7 +220,10 @@ Environment variables:
   (renderer localStorage) and "Close to tray": when enabled, closing the window
   hides it and a tray icon (Show / Quit) keeps the app running. That preference
   is stored in `settings.json`; the option is refused if the system has no
-  tray.
+  tray. Playback settings: simultaneous downloads (`maxActiveDownloads`,
+  applied live to the queue), preferred subtitle language, and remember-volume
+  (the last two in localStorage). The window remembers its size/position
+  (`windowBounds`, validated against connected displays).
 - **Renderer navigation**: four views: Browse (`view-discover`, the home view:
   catalog, magnet form, active torrent list), Player (`view-player`, torrent
   playback), Library (`view-library`), Watch (`view-watch`). The Player page is
@@ -227,7 +235,9 @@ Environment variables:
 - **Player controls**: F11 or double-click toggles fullscreen, Esc exits it;
   Space plays/pauses, Left/Right seek 10 s, Up/Down change volume, M mutes.
   Keys are ignored while typing or when a button/select has focus, and act on
-  whichever player is visible (`#stream-video` or `#local-video`).
+  whichever player is visible (`#stream-video` or `#local-video`). Closing the
+  player (top-bar button or the now-bar X) stops playback, MSE and the
+  transcode, and returns to Browse.
 - **Fullscreen**: HTML video fullscreen never settles in this Electron/Linux
   setup, so `controlsList="nofullscreen"` hides the native button and the
   players use `window:set-fullscreen` (main calls `BrowserWindow.setFullScreen`)

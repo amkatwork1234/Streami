@@ -2879,3 +2879,36 @@ body.is-player-fullscreen .subtitle-bar {
   outline: 2px solid var(--highlight);
   outline-offset: 2px;
 }
+
+/* ------------------------------------------------------------ audio tracks */
+
+.audio-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 1 250px;
+  min-width: 0;
+}
+
+.audio-select {
+  max-width: 200px;
+}
+
+/* ------------------------------------------------------ settings controls */
+
+.settings-select {
+  flex: none;
+  min-width: 120px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.player-topbar {
+  display: flex;
+  align-items: center;
+  margin-bottom: 2px;
+}

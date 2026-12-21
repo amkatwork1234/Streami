@@ -117,9 +117,14 @@
     streamSaveSlot: byId('stream-save-slot'),
     streamSubtitleSelect: byId('stream-subtitle-select'),
     streamSubtitleSave: byId('stream-subtitle-save'),
+    streamAudioGroup: byId('stream-audio-group'),
+    streamAudioSelect: byId('stream-audio-select'),
     streamDownloadSub: byId('stream-download-sub'),
     playerFiles: byId('player-files'),
     closeToTray: byId('close-to-tray'),
+    maxDownloads: byId('max-downloads'),
+    subtitleLanguage: byId('subtitle-language'),
+    rememberVolume: byId('remember-volume'),
     torrentList: byId('torrent-list'),
     libraryBody: byId('library-body'),
     localVideo: byId('local-video'),
@@ -690,7 +695,7 @@
       try {
         // The first probe timed out. Playback has cached the header pieces by
         // now, so probing again usually succeeds and enables MSE.
-        const result = await invoke('streamFile', stream.infoHash, stream.fileIndex)
+        const result = await invoke('streamFile', stream.infoHash, stream.fileIndex, { audioIndex: stream.audioIndex || 0 })
         if (!result || !canPlayWithMse(result)) {
           scheduleMseUpgrade(stream, attempt + 1)
           return
@@ -1000,6 +1005,7 @@
       }
     }
     renderPlaybackInfo()
+    renderAudioTracks()
   }
 
   function renderPendingPlayback () {
@@ -1109,6 +1115,9 @@
   }
 
   function closeActiveStream ({ silent = false, skipRender = false } = {}) {
+    // Stop everything the player page started: media elements, the MSE fetch
+    // (which closes the transcode response and kills ffmpeg), timers, subtitle
+    // tracks and pending selections.
     pauseVideo(els.streamVideo)
     mseStop()
     clearTimeout(mseUpgradeTimer)
@@ -1121,6 +1130,9 @@
     state.streamGeneration += 1
     state.loadedStreamKey = null
     state.streamSwitch = null
+    els.playerFiles.innerHTML = ''
+    els.streamAudioGroup.classList.add('hidden')
+    els.streamAudioSelect.innerHTML = ''
     resetSubtitles('stream')
     setStreamLoader('hidden')
     els.playbackZone.classList.add('hidden')
@@ -2049,8 +2061,18 @@
   }
 
   function preferredSubtitleLanguage () {
+    const saved = localSetting(SUBTITLE_LANGUAGE_KEY)
+    if (saved) return saved
     const raw = String(navigator.language || 'en').toLowerCase()
     return /^[a-z]{2}$/.test(raw.slice(0, 2)) ? raw.slice(0, 2) : 'en'
+  }
+
+  function applyRememberedVolume (video) {
+    if (localSetting(REMEMBER_VOLUME_KEY) === 'off') return
+    const saved = Number(localSetting(VOLUME_KEY))
+    if (Number.isFinite(saved) && saved >= 0 && saved <= 1) {
+      try { video.volume = saved } catch {}
+    }
   }
 
   async function searchOnlineSubtitles (key, hint) {
@@ -2155,6 +2177,44 @@
     } finally {
       entry.loading = false
       renderSubtitleBar(key)
+    }
+  }
+
+  function renderAudioTracks () {
+    const group = els.streamAudioGroup
+    if (!group) return
+    const stream = state.activeStream
+    const tracks = Array.isArray(stream?.audios) ? stream.audios : []
+    const show = Boolean(stream && stream.transcode && tracks.length > 1)
+    group.classList.toggle('hidden', !show)
+    if (!show) {
+      els.streamAudioSelect.innerHTML = ''
+      return
+    }
+    els.streamAudioSelect.innerHTML = tracks
+      .map((track) => `<option value="${track.ordinal}"${track.ordinal === (stream.audioIndex || 0) ? ' selected' : ''}>${esc(track.label)}</option>`)
+      .join('')
+  }
+
+  async function switchAudio (audioIndex) {
+    const current = state.activeStream
+    if (!current || current.local) return
+    const video = els.streamVideo
+    const startTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
+    const autoplay = !video.paused
+
+    try {
+      const result = await invoke('streamFile', current.infoHash, current.fileIndex, { audioIndex })
+      if (state.activeStream !== current) return
+      state.activeStream = { ...current, ...result, local: false }
+      state.streamSwitch = { autoplay, startTime }
+      state.loadedStreamKey = null
+      loadStreamSource(state.activeStream)
+      renderAudioTracks()
+      const label = result.audios?.find((track) => track.ordinal === audioIndex)?.label || 'default'
+      showToast(`Audio: ${label}`, 'info')
+    } catch (error) {
+      showToast(error.message, 'error')
     }
   }
 
@@ -2534,6 +2594,17 @@
   // ---------------------------------------------------------------- settings
 
   const THEME_KEY = 'streami-theme'
+  const SUBTITLE_LANGUAGE_KEY = 'streami-subtitle-language'
+  const REMEMBER_VOLUME_KEY = 'streami-remember-volume'
+  const VOLUME_KEY = 'streami-volume'
+
+  function localSetting (key) {
+    try { return localStorage.getItem(key) } catch { return null }
+  }
+
+  function setLocalSetting (key, value) {
+    try { localStorage.setItem(key, value) } catch {}
+  }
 
   function applyTheme (theme, { persist = true } = {}) {
     state.theme = theme === 'night' ? 'night' : 'day'
@@ -2562,7 +2633,12 @@
     try {
       const settings = await invoke('getAppSettings')
       if (els.closeToTray) els.closeToTray.checked = Boolean(settings?.closeToTray)
+      if (els.maxDownloads && Number.isInteger(settings?.maxActiveDownloads)) {
+        els.maxDownloads.value = String(settings.maxActiveDownloads)
+      }
     } catch {}
+    if (els.subtitleLanguage) els.subtitleLanguage.value = localSetting(SUBTITLE_LANGUAGE_KEY) || ''
+    if (els.rememberVolume) els.rememberVolume.checked = localSetting(REMEMBER_VOLUME_KEY) !== 'off'
   }
 
   async function loadCacheInfo () {    const settings = state.settings
@@ -3247,6 +3323,7 @@
 
     els.streamSubtitleSelect.addEventListener('change', () => changeSubtitle('stream', els.streamSubtitleSelect.value))
     els.localSubtitleSelect.addEventListener('change', () => changeSubtitle('local', els.localSubtitleSelect.value))
+    els.streamAudioSelect.addEventListener('change', () => switchAudio(Number(els.streamAudioSelect.value)))
 
     els.closeToTray.addEventListener('change', async () => {
       const wanted = els.closeToTray.checked
@@ -3259,6 +3336,18 @@
         showToast(error.message, 'error')
       }
     })
+
+    els.maxDownloads.addEventListener('change', async () => {
+      try {
+        const settings = await invoke('setAppSettings', { maxActiveDownloads: Number(els.maxDownloads.value) })
+        if (Number.isInteger(settings?.maxActiveDownloads)) els.maxDownloads.value = String(settings.maxActiveDownloads)
+      } catch (error) {
+        showToast(error.message, 'error')
+      }
+    })
+
+    els.subtitleLanguage.addEventListener('change', () => setLocalSetting(SUBTITLE_LANGUAGE_KEY, els.subtitleLanguage.value))
+    els.rememberVolume.addEventListener('change', () => setLocalSetting(REMEMBER_VOLUME_KEY, els.rememberVolume.checked ? 'on' : 'off'))
 
     // Remote posters can fail (offline, blocked host); show the fallback art.
     document.addEventListener('error', (event) => {
@@ -3330,6 +3419,11 @@
         event.preventDefault()
         toggleFullscreen()
       })
+      video.addEventListener('volumechange', () => {
+        if (localSetting(REMEMBER_VOLUME_KEY) === 'off') return
+        setLocalSetting(VOLUME_KEY, String(video.volume))
+      })
+      applyRememberedVolume(video)
     }
 
     streamVideo.addEventListener('waiting', () => {

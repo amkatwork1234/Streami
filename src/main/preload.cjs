@@ -15,7 +15,7 @@ contextBridge.exposeInMainWorld('streami', {
   clearCache: (target, options) => ipcRenderer.invoke('cache:clear', target, options),
   addMagnet: (magnet, options) => ipcRenderer.invoke('torrent:add-magnet', magnet, options),
   openTorrentFile: () => ipcRenderer.invoke('torrent:open-file'),
-  streamFile: (infoHash, fileIndex) => ipcRenderer.invoke('torrent:stream', infoHash, fileIndex),
+  streamFile: (infoHash, fileIndex, options) => ipcRenderer.invoke('torrent:stream', infoHash, fileIndex, options),
   downloadFiles: (infoHash, fileIndices) => ipcRenderer.invoke('torrent:download', infoHash, fileIndices),
   pauseDownload: (infoHash) => ipcRenderer.invoke('torrent:pause', infoHash),
   resumeDownload: (infoHash) => ipcRenderer.invoke('torrent:resume', infoHash),
