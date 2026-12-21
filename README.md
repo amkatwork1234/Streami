@@ -25,9 +25,10 @@ use it with material you have the right to access.
 
 Streami is an Electron app.
 
-- **Linux**: run `Streami-1.0.0.AppImage`. If it does not start, your system may
-  be missing FUSE 2 (`libfuse2` / `libfuse2t64`). You can also extract the
-  AppImage and run the binary inside.
+- **Linux**: run `Streami-1.0.0.AppImage`. If it does not start, your system is
+  probably missing FUSE 2 (`libfuse2` / `libfuse2t64`). The build also contains
+  `linux-unpacked/streami`, which is an ordinary executable and does not need
+  FUSE. See [Build and run it yourself](#build-and-run-it-yourself).
 - **Windows**: use the NSIS installer (`.exe`).
 - **macOS**: use the `.dmg`.
 
@@ -81,10 +82,63 @@ Browse and subtitle search.
 
 - **Slow loading or streaming**: a VPN can slow or block peer-to-peer traffic.
   Try again with the VPN off to check.
-- **AppImage will not launch**: install FUSE 2, or run
-  `./Streami-1.0.0.AppImage --appimage-extract-and-run`.
+- **AppImage will not launch**: install FUSE 2 (`libfuse2` / `libfuse2t64`), or
+  use `APPIMAGE_EXTRACT_AND_RUN=1 ./Streami-1.0.0.AppImage`, or run
+  `release/linux-unpacked/streami` instead.
 - **A video will not play**: some video codecs are not supported by the built-in
   player. Audio formats are converted automatically, video less reliably.
+
+## Build and run it yourself
+
+You can run Streami from source or package it into a standalone app.
+
+### Run from source
+
+Requires Node 22+ and the dependencies in `node_modules` (`npm install`):
+
+```bash
+./node_modules/.bin/electron . --no-sandbox
+./node_modules/.bin/electron . --no-sandbox --dev   # opens DevTools
+```
+
+`--no-sandbox` is needed on Linux systems where AppArmor restricts unprivileged
+user namespaces. Without it Chromium refuses to start.
+
+### Build a standalone app
+
+```bash
+./node_modules/.bin/electron-builder --linux AppImage --x64
+```
+
+This writes two usable things into `release/`:
+
+- `release/linux-unpacked/streami` is a plain executable and the most reliable
+  way to run the packaged app:
+  ```bash
+  ./release/linux-unpacked/streami --no-sandbox
+  ```
+- `release/Streami-1.0.0.AppImage` is the single-file build. It needs FUSE 2; if
+  that is missing, extract and run it instead:
+  ```bash
+  ./release/Streami-1.0.0.AppImage --appimage-extract
+  ./squashfs-root/AppRun --no-sandbox
+
+  # or run straight from the AppImage without installing anything
+  APPIMAGE_EXTRACT_AND_RUN=1 ./release/Streami-1.0.0.AppImage --no-sandbox
+  ```
+
+If the `electron-builder` launcher itself fails, run its CLI with Bun:
+
+```bash
+"$FREEBUFF_BUN" node_modules/electron-builder/out/cli/cli.js --linux AppImage --x64
+```
+
+Use `--config.directories.output=/tmp/streami-build` to build somewhere other
+than `release/`, which is handy while another copy of the app is running.
+
+`ffmpeg` (`vendor/ffmpeg/linux-x64/`) is bundled into `resources/vendor` by the
+build, so audio conversion works in the packaged app. Source edits show up on
+the next launch when running from source, but a packaged build must be rebuilt.
 
 ## For developers
 
