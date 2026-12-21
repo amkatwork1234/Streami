@@ -2,6 +2,7 @@
   'use strict'
 
   const FILE_PREVIEW_LIMIT = 40
+  const GENRES = ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Thriller', 'War', 'Western']
   const api = window.streami
 
   const state = {
@@ -29,6 +30,7 @@
     discover: {
       mediaType: 'movie',
       catalog: 'top',
+      genre: '',
       query: '',
       movies: [],
       loading: false,
@@ -106,7 +108,6 @@
     openTorrentButton: byId('open-torrent-button'),
     playbackZone: byId('playback-zone'),
     streamVideo: byId('stream-video'),
-    streamRemaining: byId('stream-remaining'),
     streamLoader: byId('stream-loader'),
     streamSpinner: byId('stream-spinner'),
     streamLoaderTitle: byId('stream-loader-title'),
@@ -114,11 +115,13 @@
     streamRetry: byId('stream-retry'),
     streamTitle: byId('stream-title'),
     streamSub: byId('stream-sub'),
+    streamStats: byId('stream-stats'),
     streamSaveSlot: byId('stream-save-slot'),
     streamSubtitleSelect: byId('stream-subtitle-select'),
     streamSubtitleSave: byId('stream-subtitle-save'),
     streamAudioGroup: byId('stream-audio-group'),
     streamAudioSelect: byId('stream-audio-select'),
+    streamSubtitleOverlay: byId('stream-subtitle-overlay'),
     streamDownloadSub: byId('stream-download-sub'),
     playerFiles: byId('player-files'),
     closeToTray: byId('close-to-tray'),
@@ -131,6 +134,7 @@
     localRemaining: byId('local-remaining'),
     localSubtitleSelect: byId('local-subtitle-select'),
     localSubtitleSave: byId('local-subtitle-save'),
+    localSubtitleOverlay: byId('local-subtitle-overlay'),
     localLoader: byId('local-loader'),
     localSpinner: byId('local-spinner'),
     localLoaderTitle: byId('local-loader-title'),
@@ -143,6 +147,7 @@
     discoverInput: byId('discover-input'),
     discoverMedia: byId('discover-media'),
     discoverTabs: byId('discover-tabs'),
+    discoverGenres: byId('discover-genres'),
     discoverStatus: byId('discover-status'),
     discoverGrid: byId('discover-grid'),
     discoverDetail: byId('discover-detail'),
@@ -168,6 +173,8 @@
       activeVtt: null,
       activeLabel: '',
       activeLanguage: null,
+      cues: [],
+      rafId: null,
       userChosen: false,
       autoTried: false
     }
@@ -594,16 +601,6 @@
     label.textContent = `${seconds ? formatDuration(seconds) : '0:00'} remaining`
   }
 
-  function updateStreamRemaining () {
-    const stream = state.activeStream
-    // Native playback of a growing fragmented MP4 can report only the
-    // buffered length. Prefer the original duration for converted streams.
-    const duration = state.mse.active ? state.mse.duration
-      : stream?.local ? stream.duration || els.streamVideo.duration
-        : stream?.transcode ? stream.duration : els.streamVideo.duration
-    updateRemaining(els.streamVideo, els.streamRemaining, duration)
-  }
-
   function streamErrorText (video) {
     const code = video.error?.code
     if (code === 4) return 'This format or codec is not supported by the built-in player. You can still download the file.'
@@ -624,11 +621,6 @@
 
     if (stream.local) {
       setStreamLoader('loading', 'Opening saved video…', 'Loading from your Library.')
-      invoke('getLibraryMediaInfo', stream.entryId).then((info) => {
-        if (state.activeStream !== stream || !info?.duration) return
-        stream.duration = info.duration
-        updateStreamRemaining()
-      }).catch(() => {})
     } else if (stream.videoTranscode) {
       setStreamLoader('loading', 'Preparing video…', 'Converting the video for the built-in player. This can take longer on slower computers.')
     } else if (stream.transcode) {
@@ -1038,6 +1030,13 @@
     else subParts.push('Streaming from torrent')
     els.streamSub.textContent = subParts.join(' · ')
 
+    const stats = []
+    if (torrent) {
+      stats.push(plural(torrent.peers || 0, 'peer'))
+      stats.push(`↓ ${formatSpeed(torrent.speed || 0)}`)
+    }
+    els.streamStats.textContent = stats.join(' · ')
+
     if (stream.local) {
       setHtmlIfChanged(els.streamSaveSlot, `<span class="saved-state is-done">${icon('check')}In your Library</span>`)
       return
@@ -1092,8 +1091,14 @@
       state.activeStream = { ...stream, local: false }
       state.loadedStreamKey = null
       state.streamSwitch = { autoplay: true, startTime: 0 }
-      const torrentName = findTorrent(stream.infoHash)?.name || ''
-      setSubtitleTarget('stream', { kind: 'torrent', infoHash: stream.infoHash, fileIndex: stream.fileIndex }, `${torrentName} ${stream.fileName}`.trim())
+      const torrent = findTorrent(stream.infoHash)
+      const entity = torrent?.entity || null
+      setSubtitleTarget(
+        'stream',
+        { kind: 'torrent', infoHash: stream.infoHash, fileIndex: stream.fileIndex },
+        `${torrent?.name || ''} ${stream.fileName}`.trim(),
+        entity ? { imdbId: entity.id, imdbType: entity.type } : {}
+      )
       scheduleMseUpgrade(state.activeStream)
       renderCurrentView()
     } finally {
@@ -1189,7 +1194,7 @@
       }
       state.streamSwitch = { autoplay: wasPlaying, startTime: resumeTime }
       state.loadedStreamKey = null
-      setSubtitleTarget('stream', { kind: 'library', id: entry.id }, entry.fileName)
+      setSubtitleTarget('stream', { kind: 'library', id: entry.id }, entry.fileName, entry.entityId ? { imdbId: entry.entityId, imdbType: entry.entityType } : {})
       showToast(`"${entry.title}" finished downloading. Now playing from your Library.`, 'success')
       return
     }
@@ -1912,7 +1917,7 @@
     video.removeAttribute('src')
     video.load()
     setLocalLoader('loading', 'Opening video…', 'Loading from your disk.')
-    setSubtitleTarget('local', { kind: 'library', id: entry.id }, entry.fileName)
+    setSubtitleTarget('local', { kind: 'library', id: entry.id }, entry.fileName, entry.entityId ? { imdbId: entry.entityId, imdbType: entry.entityType } : {})
     const playback = state.localPlayback
     const start = (info) => {
       if (state.localPlayback !== playback) return
@@ -2023,12 +2028,17 @@
   function clearSubtitleTrack (key) {
     const entry = state.subtitles[key]
     const video = subtitleVideo(key)
+    if (entry.rafId) cancelAnimationFrame(entry.rafId)
+    entry.rafId = null
     for (const track of [...video.querySelectorAll('track')]) track.remove()
     if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl)
     entry.blobUrl = null
+    entry.cues = []
     entry.activeVtt = null
     entry.activeLabel = ''
     entry.activeLanguage = null
+    const overlay = subtitleOverlay(key)
+    if (overlay) overlay.textContent = ''
   }
 
   function resetSubtitles (key) {
@@ -2037,7 +2047,7 @@
     renderSubtitleBar(key)
   }
 
-  async function setSubtitleTarget (key, target, hint = '') {
+  async function setSubtitleTarget (key, target, hint = '', onlineHints = {}) {
     resetSubtitles(key)
     const entry = state.subtitles[key]
     entry.target = target
@@ -2057,7 +2067,7 @@
         maybeAutoSelectSubtitle(key)
       }
     }
-    searchOnlineSubtitles(key, hint)
+    searchOnlineSubtitles(key, hint, onlineHints)
   }
 
   function preferredSubtitleLanguage () {
@@ -2075,7 +2085,7 @@
     }
   }
 
-  async function searchOnlineSubtitles (key, hint) {
+  async function searchOnlineSubtitles (key, hint, onlineHints = {}) {
     const entry = state.subtitles[key]
     const target = entry.target
     if (!target) return
@@ -2084,7 +2094,8 @@
     try {
       const result = await invoke('searchOnlineSubtitles', target, {
         hint,
-        preferredLanguage: preferredSubtitleLanguage()
+        preferredLanguage: preferredSubtitleLanguage(),
+        ...onlineHints
       })
       if (entry.target !== target) return
       entry.online = Array.isArray(result?.tracks) ? result.tracks : []
@@ -2116,27 +2127,111 @@
     changeSubtitle(key, candidate, { auto: true })
   }
 
+  const SUBTITLE_POSITION_KEY = 'streami-subtitle-position'
+  const SUBTITLE_SYNC_KEY = 'streami-subtitle-sync'
+
+  function subtitlePosition () {
+    const value = Number(localSetting(SUBTITLE_POSITION_KEY))
+    return Number.isFinite(value) && value >= 2 && value <= 40 ? value : 10
+  }
+
+  function subtitleSync () {
+    const value = Number(localSetting(SUBTITLE_SYNC_KEY))
+    return Number.isFinite(value) && Math.abs(value) <= 10 ? value : 0
+  }
+
+  function subtitleOverlay (key) {
+    return key === 'stream' ? els.streamSubtitleOverlay : els.localSubtitleOverlay
+  }
+
+  function refreshSubtitleControls () {
+    const position = subtitlePosition()
+    const offset = subtitleSync()
+    for (const node of document.querySelectorAll('.subtitle-position-value')) node.textContent = `${position}%`
+    for (const node of document.querySelectorAll('.subtitle-sync-value')) {
+      node.textContent = `${offset > 0 ? '+' : ''}${offset.toFixed(1)}s`
+    }
+    for (const overlay of document.querySelectorAll('.subtitle-overlay')) overlay.style.bottom = `${position}%`
+  }
+
+  function parseVtt (text) {
+    const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n')
+    const cues = []
+    const timing = /^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})/
+    let index = 0
+    while (index < lines.length) {
+      const match = timing.exec(lines[index])
+      if (!match) {
+        index += 1
+        continue
+      }
+      const seconds = (hours, minutes, secs, ms) =>
+        Number(hours || 0) * 3600 + Number(minutes) * 60 + Number(secs) + Number(ms) / 1000
+      const start = seconds(match[1], match[2], match[3], match[4])
+      const end = seconds(match[5], match[6], match[7], match[8])
+      index += 1
+      const textLines = []
+      while (index < lines.length && lines[index].trim() !== '') {
+        textLines.push(lines[index])
+        index += 1
+      }
+      const cueText = textLines.join('\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#0?39;/g, "'")
+        .replace(/&nbsp;/g, ' ')
+        .trim()
+      if (cueText && end > start) cues.push({ start, end, text: cueText })
+    }
+    return cues.sort((a, b) => a.start - b.start)
+  }
+
+  function updateSubtitleOverlay (key) {
+    const entry = state.subtitles[key]
+    const overlay = subtitleOverlay(key)
+    if (!entry || !overlay) return
+
+    if (entry.cues.length === 0) {
+      if (overlay.textContent) overlay.textContent = ''
+      return
+    }
+
+    const video = subtitleVideo(key)
+    // Positive sync delays subtitles (they were appearing early).
+    const time = video.currentTime - subtitleSync()
+    let text = ''
+    for (const cue of entry.cues) {
+      if (cue.start > time) break
+      if (time <= cue.end) {
+        text = cue.text
+        break
+      }
+    }
+    if (overlay.textContent !== text) overlay.textContent = text
+
+    // Animate only while playing; media events update it when paused/seeking.
+    if (!video.paused && !entry.rafId) {
+      entry.rafId = requestAnimationFrame(() => {
+        entry.rafId = null
+        updateSubtitleOverlay(key)
+      })
+    }
+  }
+
   function attachSubtitleTrack (key, { vtt, label, language }) {
     const entry = state.subtitles[key]
-    const video = subtitleVideo(key)
     clearSubtitleTrack(key)
     if (!vtt) return
-    const blobUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }))
-    const track = document.createElement('track')
-    track.kind = 'subtitles'
-    track.label = label || 'Subtitle'
-    track.srclang = language || 'en'
-    track.src = blobUrl
-    track.default = true
-    track.addEventListener('load', () => {
-      try { track.track.mode = 'showing' } catch {}
-    })
-    video.appendChild(track)
-    try { track.track.mode = 'showing' } catch {}
-    entry.blobUrl = blobUrl
+    // Native <track> rendering cannot be repositioned or time-shifted, so the
+    // cues are drawn in our own overlay instead.
     entry.activeVtt = vtt
     entry.activeLabel = label || 'subtitle'
     entry.activeLanguage = language || null
+    entry.cues = parseVtt(vtt)
+    updateSubtitleOverlay(key)
   }
 
   async function changeSubtitle (key, value, { auto = false } = {}) {
@@ -2248,10 +2343,11 @@
     discover.streamSeq += 1
   }
 
-  async function loadCatalog (catalogId = state.discover.catalog, { search = '' } = {}) {
+  async function loadCatalog (catalogId = state.discover.catalog, { search = '', genre = state.discover.genre } = {}) {
     const discover = state.discover
     discover.catalog = catalogId
     discover.query = search
+    discover.genre = genre
     discover.movies = []
     discover.loading = true
     discover.error = null
@@ -2260,9 +2356,11 @@
     markDiscoverDirty()
 
     try {
-      const movies = search
-        ? await invoke('catalogSearch', discover.mediaType, search)
-        : await invoke('catalogList', discover.mediaType, catalogId)
+      const movies = discover.mediaType === 'anime'
+        ? await invoke('animeList', { search, sort: catalogId === 'imdbRating' ? 'score' : 'popular' })
+        : search
+          ? await invoke('catalogSearch', discover.mediaType, search, discover.genre)
+          : await invoke('catalogList', discover.mediaType, catalogId, discover.genre)
       if (seq !== discover.listSeq) return
       discover.movies = movies
     } catch (error) {
@@ -2295,10 +2393,25 @@
     discover.streamSeq += 1
     markDiscoverDirty()
 
-    invoke('catalogMeta', discover.mediaType, item.id)
+    const isAnime = discover.mediaType === 'anime'
+    const metaRequest = isAnime
+      ? invoke('animeMeta', item.id)
+      : invoke('catalogMeta', discover.mediaType, item.id)
+
+    metaRequest
       .then((meta) => {
         if (seq !== discover.titleSeq) return
         discover.meta = meta
+        if (isAnime) {
+          if (meta.type === 'series' && meta.videos.length) {
+            discover.season = 1
+          } else if (meta.imdbId) {
+            loadStreamsFor(meta.imdbId, '')
+          } else {
+            discover.streamsError = 'Could not match this anime to an IMDb entry, so torrents are unavailable.'
+          }
+          return
+        }
         if (discover.mediaType === 'series') {
           const seasons = seasonsOf(meta.videos)
           if (seasons.length) discover.season = seasons.includes(1) ? 1 : seasons[0]
@@ -2314,7 +2427,7 @@
         markDiscoverDirty()
       })
 
-    if (discover.mediaType === 'movie') loadStreamsFor(item.id, '')
+    if (!isAnime && discover.mediaType === 'movie') loadStreamsFor(item.id, '')
   }
 
   function loadStreamsFor (videoId, label) {
@@ -2381,9 +2494,22 @@
   function renderDiscoverView () {
     state.discover.dirty = false
     renderDiscoverTabs()
+    renderGenreTabs()
     renderDiscoverStatus()
     renderDiscoverGrid()
     renderDiscoverDetail()
+  }
+
+  function renderGenreTabs () {
+    if (!els.discoverGenres) return
+    if (state.discover.mediaType === 'anime') {
+      els.discoverGenres.innerHTML = ''
+      return
+    }
+    const current = state.discover.genre
+    els.discoverGenres.innerHTML = ['', ...GENRES]
+      .map((genre) => `<button class="catalog-tab genre-tab${genre === current ? ' is-active' : ''}" type="button" data-action="discover-genre" data-genre="${esc(genre)}">${genre ? esc(genre) : 'All genres'}</button>`)
+      .join('')
   }
 
   function renderDiscoverTabs () {
@@ -2461,7 +2587,7 @@
 
     const genres = Array.isArray(meta?.genres) ? meta.genres : []
     const plot = meta?.description || (discover.metaLoading ? 'Loading details…' : 'No description available.')
-    const isSeries = discover.mediaType === 'series'
+    const isSeries = discover.mediaType === 'series' || (discover.mediaType === 'anime' && meta?.type === 'series')
 
     els.discoverDetail.innerHTML = `
       <div class="movie-detail">
@@ -2551,14 +2677,21 @@
 
   function discoverEntity () {
     const discover = state.discover
-    return discover.selected
-      ? {
-          id: discover.selected.id,
-          type: discover.mediaType,
-          title: discover.meta?.name || discover.selected.name,
-          poster: discover.meta?.poster || discover.selected.poster
-        }
-      : null
+    if (!discover.selected) return null
+    if (discover.mediaType === 'anime') {
+      return {
+        id: discover.meta?.imdbId || null,
+        type: discover.meta?.type || 'series',
+        title: discover.meta?.name || discover.selected.name,
+        poster: discover.meta?.poster || discover.selected.poster
+      }
+    }
+    return {
+      id: discover.selected.id,
+      type: discover.mediaType,
+      title: discover.meta?.name || discover.selected.name,
+      poster: discover.meta?.poster || discover.selected.poster
+    }
   }
 
   function renderTorrentOption (option, index) {
@@ -3118,6 +3251,9 @@
         els.discoverInput.value = ''
         loadCatalog(target.dataset.catalog || 'top')
         break
+      case 'discover-genre':
+        loadCatalog(state.discover.catalog, { search: state.discover.query, genre: target.dataset.genre || '' })
+        break
       case 'discover-open':
         if (target.dataset.id) openDiscoverTitle(target.dataset.id)
         break
@@ -3144,7 +3280,14 @@
       case 'discover-retry-streams': {
         const discover = state.discover
         if (!discover.selected) break
-        if (discover.mediaType === 'series' && discover.episode) {
+        if (discover.mediaType === 'anime') {
+          if (discover.episode) {
+            const episode = discover.episode
+            loadStreamsFor(episode.id, `S${episode.season}E${episode.episode} · ${episode.name}`)
+          } else if (discover.meta?.imdbId) {
+            loadStreamsFor(discover.meta.imdbId, '')
+          }
+        } else if (discover.mediaType === 'series' && discover.episode) {
           const episode = discover.episode
           loadStreamsFor(episode.id, `S${episode.season}E${episode.episode} · ${episode.name}`)
         } else if (discover.mediaType === 'movie') {
@@ -3187,6 +3330,22 @@
       case 'set-theme':
         if (target.dataset.theme) applyTheme(target.dataset.theme)
         break
+      case 'subtitle-tweak': {
+        const kind = target.dataset.kind
+        const delta = Number(target.dataset.delta) || 0
+        if (kind === 'position') {
+          const next = Math.min(40, Math.max(2, subtitlePosition() + delta))
+          setLocalSetting(SUBTITLE_POSITION_KEY, String(next))
+          refreshSubtitleControls()
+        } else if (kind === 'sync') {
+          const next = Math.round(Math.max(-10, Math.min(10, subtitleSync() + delta)) * 10) / 10
+          setLocalSetting(SUBTITLE_SYNC_KEY, String(next))
+          refreshSubtitleControls()
+          updateSubtitleOverlay('stream')
+          updateSubtitleOverlay('local')
+        }
+        break
+      }
       case 'clear-cache': {
         const cacheTarget = target.dataset.target || 'all'
         if (cacheTarget === 'stream' || cacheTarget === 'all') {
@@ -3407,7 +3566,6 @@
   function bindVideoEvents () {
     const streamVideo = els.streamVideo
     for (const event of ['timeupdate', 'durationchange', 'loadedmetadata', 'seeked', 'emptied']) {
-      streamVideo.addEventListener(event, updateStreamRemaining)
       els.localVideo.addEventListener(event, () =>
         updateRemaining(els.localVideo, els.localRemaining, state.localPlayback?.duration || els.localVideo.duration))
     }
@@ -3423,6 +3581,9 @@
         if (localSetting(REMEMBER_VOLUME_KEY) === 'off') return
         setLocalSetting(VOLUME_KEY, String(video.volume))
       })
+      for (const event of ['timeupdate', 'seeked', 'play', 'pause', 'ratechange']) {
+        video.addEventListener(event, () => updateSubtitleOverlay(video === els.streamVideo ? 'stream' : 'local'))
+      }
       applyRememberedVolume(video)
     }
 
@@ -3492,6 +3653,7 @@
   async function init () {
     document.body.dataset.platform = api?.platform || ''
     loadTheme()
+    refreshSubtitleControls()
     bindStaticEvents()
     bindVideoEvents()
 

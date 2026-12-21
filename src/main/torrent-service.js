@@ -167,6 +167,18 @@ function parseEpisodeName (name) {
   return { season: Number(match[1]), episode: Number(match[2]) }
 }
 
+/**
+ * Like parseEpisodeName, but also understands anime-style numbering
+ * ("[Group] Show - 05 [1080p].mkv") as season 1.
+ */
+function episodeFromHint (name) {
+  const known = parseEpisodeName(name)
+  if (known) return known
+  const text = String(name || '').replace(/\.[a-z0-9]{2,5}$/i, '')
+  const dash = /(?:^|[\s._-])-\s*(\d{1,3})(?:\D|$)/.exec(text)
+  return dash ? { season: 1, episode: Number(dash[1]) } : null
+}
+
 function sanitizeFileName (value) {
   return String(value || '')
     .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
@@ -217,10 +229,14 @@ function firstMarkerIndex (text, regex) {
 }
 
 function titleCandidates (hint) {
-  const text = String(hint || '').replace(/\.[a-z0-9]{2,5}$/i, '')
-  const episodeMatch = /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,2})(?=[^a-z0-9]|$)/i.exec(text) ||
-    /(?:^|[^0-9])(\d{1,2})x(\d{1,2})(?=[^0-9]|$)/i.exec(text)
-  const yearMatch = /(?:^|[^0-9])((?:19|20)\d{2})(?=[^0-9]|$)/.exec(text)
+  const raw = String(hint || '').replace(/\.[a-z0-9]{2,5}$/i, '')
+  const sxeMatch = /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,2})(?=[^a-z0-9]|$)/i.exec(raw) ||
+    /(?:^|[^0-9])(\d{1,2})x(\d{1,2})(?=[^0-9]|$)/i.exec(raw)
+  const yearMatch = /(?:^|[^0-9])((?:19|20)\d{2})(?=[^0-9]|$)/.exec(raw)
+
+  // Bracket groups are release tags ("[SubsPlease]", "(1080p)"), not titles.
+  const text = raw.replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ')
+  const dashMatch = /(?:^|[\s._-])-\s*(\d{1,3})(?=\D|$)/.exec(text)
 
   // Cut the title at the first season/episode/year marker that leaves a title.
   const cuts = [
@@ -228,6 +244,7 @@ function titleCandidates (hint) {
     firstMarkerIndex(text, /(?:^|[^0-9])\d{1,2}x\d{1,2}(?=[^0-9]|$)/i),
     firstMarkerIndex(text, /(?:^|[^a-z0-9])s\d{1,2}(?=[^a-z0-9]|$)/i),
     firstMarkerIndex(text, /(?:^|[^a-z0-9])e\d{1,2}(?=[^a-z0-9]|$)/i),
+    firstMarkerIndex(text, /(?:^|[\s._-])-\s*\d{1,3}(?=\D|$)/),
     firstMarkerIndex(text, /(?:^|[^0-9])(?:19|20)\d{2}(?=[^0-9]|$)/)
   ].filter((index) => index > 0)
   const cut = cuts.length ? Math.min(...cuts) : text.length
@@ -239,11 +256,13 @@ function titleCandidates (hint) {
     .replace(/\s+/g, ' ')
     .trim()
 
-  return {
-    title,
-    year: yearMatch?.[1] || null,
-    episode: episodeMatch ? { season: Number(episodeMatch[1]), episode: Number(episodeMatch[2]) } : null
-  }
+  const episode = sxeMatch
+    ? { season: Number(sxeMatch[1]), episode: Number(sxeMatch[2]) }
+    : dashMatch
+      ? { season: 1, episode: Number(dashMatch[1]) }
+      : null
+
+  return { title, year: yearMatch?.[1] || null, episode }
 }
 
 function tokenizeRelease (value) {
@@ -317,6 +336,7 @@ export class TorrentService extends EventEmitter {
     this._updateTimer = null
     this._updateScheduled = false
     this._lastUpdateAt = 0
+    this._activeMediaRequests = 0
     this._saveChain = Promise.resolve()
     this._destroyed = false
   }
@@ -350,7 +370,7 @@ export class TorrentService extends EventEmitter {
       if (this.sessions.size === 0) return
       const busy = [...this.sessions.values()].some((session) =>
         !session.ready || session.download?.status === 'downloading'
-      )
+      ) || this._activeMediaRequests > 0
       if (busy || Date.now() - this._lastUpdateAt >= 4000) this._queueUpdate()
     }, 1000)
 
@@ -850,9 +870,11 @@ export class TorrentService extends EventEmitter {
     }
 
     let closed = false
+    this._activeMediaRequests += 1
     const cleanup = () => {
       if (closed) return
       closed = true
+      this._activeMediaRequests = Math.max(0, this._activeMediaRequests - 1)
       if (stream && typeof stream.destroy === 'function') stream.destroy()
     }
 
@@ -986,6 +1008,14 @@ export class TorrentService extends EventEmitter {
     const ffmpeg = this._ffmpegPath
     const child = spawn(ffmpeg, this._streamTranscodeArgs(sourceInput, video, start, audioIndex), { stdio: ['ignore', 'pipe', 'pipe'] })
 
+    this._activeMediaRequests += 1
+    let counted = true
+    const releaseRequest = () => {
+      if (!counted) return
+      counted = false
+      this._activeMediaRequests = Math.max(0, this._activeMediaRequests - 1)
+    }
+
     let started = false
     let stderr = ''
     let finished = false
@@ -1037,6 +1067,7 @@ export class TorrentService extends EventEmitter {
     const kill = () => {
       if (finished) return
       finished = true
+      releaseRequest()
       try { child.kill('SIGKILL') } catch {}
       discardCache()
     }
@@ -1079,6 +1110,7 @@ export class TorrentService extends EventEmitter {
         finishCache()
       }
       if (res.headersSent && !res.writableEnded) res.end()
+      releaseRequest()
     })
 
     const abort = () => kill()
@@ -2416,12 +2448,24 @@ export class TorrentService extends EventEmitter {
    * Search online subtitles for the playing item and score them: preferred
    * language first, then release-name matches with the video.
    */
-  async searchOnlineSubtitles (target, { hint = '', preferredLanguage = 'en' } = {}) {
+  async searchOnlineSubtitles (target, { hint = '', preferredLanguage = 'en', imdbId = null, imdbType = null } = {}) {
     const targetKey = this._targetKey(target)
     if (!targetKey) throw new Error('Unknown subtitle source.')
     if (!this._fetch) return { tracks: [], defaultId: null, resolvedTitle: null }
 
-    const resolved = await this._resolveOnlineVideoId(hint)
+    // When the torrent's catalog metadata is known, use its IMDb id instead of
+    // guessing from the release name (anime names are often romaji).
+    const preferredId = /^tt\d{5,}$/.test(String(imdbId || '')) ? String(imdbId) : null
+    let resolved = null
+    if (preferredId) {
+      if (imdbType !== 'series') {
+        resolved = { kind: 'movie', videoId: preferredId, title: '' }
+      } else {
+        const episode = episodeFromHint(hint)
+        if (episode) resolved = { kind: 'series', videoId: `${preferredId}:${episode.season}:${episode.episode}`, title: '' }
+      }
+    }
+    if (!resolved) resolved = await this._resolveOnlineVideoId(hint)
     if (!resolved) {
       this._onlineSubtitles.delete(targetKey)
       return { tracks: [], defaultId: null, resolvedTitle: null }
@@ -2685,12 +2729,14 @@ export class TorrentService extends EventEmitter {
       id: session.infoHash,
       infoHash: session.infoHash,
       name: session.name,
+      entity: session.entity || null,
       status: session.status,
       error: session.error,
       ready,
       addedAt: session.addedAt,
       totalLength: ready ? torrent.length : 0,
       peers: torrent ? torrent.numPeers : 0,
+      speed: torrent ? torrent.downloadSpeed : 0,
       files,
       download: downloadSnapshot,
       peerRetryAt: torrent?.discovery?.tracker && !torrent.numPeers ? this._peerRetryAt(session) : null

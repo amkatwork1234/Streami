@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { TorrentService } from './torrent-service.js'
 import { createCatalogService } from './catalog.js'
+import { createAnimeService } from './anime.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const projectRoot = path.resolve(__dirname, '..', '..')
@@ -276,10 +277,13 @@ function registerIpc () {
   // from the sandboxed renderer. net.fetch uses Chromium's networking stack,
   // which handles proxies and IPv6 fallback better than Node's fetch.
   const catalog = createCatalogService({ fetchImpl: (url, init) => net.fetch(url, init) })
-  registerHandle('catalog:list', (mediaType, catalogId) => catalog.fetchCatalog(mediaType, catalogId))
-  registerHandle('catalog:search', (mediaType, query) => catalog.searchCatalog(mediaType, query))
+  const anime = createAnimeService({ fetchImpl: (url, init) => net.fetch(url, init) })
+  registerHandle('catalog:list', (mediaType, catalogId, genre) => catalog.fetchCatalog(mediaType, catalogId, genre))
+  registerHandle('catalog:search', (mediaType, query, genre) => catalog.searchCatalog(mediaType, query, genre))
   registerHandle('catalog:meta', (mediaType, imdbId) => catalog.fetchMeta(mediaType, imdbId))
   registerHandle('catalog:streams', (videoId) => catalog.fetchStreams(videoId))
+  registerHandle('anime:list', (options) => anime.listAnime(options))
+  registerHandle('anime:meta', (id) => anime.getAnimeMeta(id))
 }
 
 function createWindow () {

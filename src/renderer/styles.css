@@ -2159,6 +2159,11 @@ h1 {
     padding-left: 12px;
   }
 
+  .subtitle-group + .subtitle-group {
+    padding-left: 0;
+    border-left: 0;
+  }
+
   .library-grid {
     grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
     gap: 14px;
@@ -2600,39 +2605,166 @@ h1 {
 .subtitle-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 16px 10px 20px;
   border-top: 1px solid var(--line);
-  background: rgba(0, 0, 0, 0.015);
+  background: var(--surface-2);
+}
+
+.subtitle-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.subtitle-group-main {
+  flex: 1 1 320px;
+}
+
+.subtitle-group + .subtitle-group {
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
 }
 
 .subtitle-icon {
+  flex: none;
   width: 17px;
   height: 17px;
   color: var(--muted);
 }
 
 .subtitle-label {
-  font-size: 11px;
+  flex: none;
+  font-size: 10.5px;
   font-weight: 800;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--muted);
+  color: var(--muted-2);
+}
+
+.subtitle-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .subtitle-select {
-  flex: 1;
-  max-width: 430px;
-  padding: 7px 10px;
-  border-radius: 9px;
+  width: 100%;
+  min-width: 0;
+  max-width: 380px;
+  height: 34px;
+  padding: 0 30px 0 12px;
+  appearance: none;
+  -webkit-appearance: none;
   border: 1px solid var(--line);
-  background: var(--panel-2);
+  border-radius: 10px;
+  background: var(--surface);
   color: var(--text);
+  font: inherit;
   font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.subtitle-select:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.subtitle-select:focus-visible {
+  outline: none;
+  border-color: var(--highlight-line);
+  box-shadow: 0 0 0 3px var(--highlight-soft);
 }
 
 .subtitle-select:disabled {
   opacity: 0.6;
+  cursor: default;
+}
+
+.subtitle-chevron {
+  position: absolute;
+  right: 9px;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.subtitle-save {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.subtitle-save:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.subtitle-save .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.subtitle-tweaks {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-left: auto;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.tweak-group {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.tweak-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: var(--line);
+}
+
+.subtitle-tweaks .icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.subtitle-tweaks .icon-btn:hover:not(:disabled) {
+  background: var(--overlay);
+  color: var(--text);
+}
+
+.subtitle-tweaks .icon-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.tweak-value {
+  min-width: 42px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
 }
 
 /* --------------------------------------------------- window-fullscreen player */
@@ -2883,15 +3015,11 @@ body.is-player-fullscreen .subtitle-bar {
 /* ------------------------------------------------------------ audio tracks */
 
 .audio-group {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 0 1 250px;
-  min-width: 0;
+  flex: 0 1 260px;
 }
 
 .audio-select {
-  max-width: 200px;
+  max-width: 220px;
 }
 
 /* ------------------------------------------------------ settings controls */
@@ -2911,4 +3039,65 @@ body.is-player-fullscreen .subtitle-bar {
   display: flex;
   align-items: center;
   margin-bottom: 2px;
+}
+
+/* -------------------------------------------------------------- genre tabs */
+
+.genre-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -6px 0 18px;
+}
+
+.genre-tab {
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+.now-stats {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------- subtitle overlay */
+
+.subtitle-overlay {
+  position: absolute;
+  left: 50%;
+  bottom: 10%;
+  z-index: 1;
+  max-width: 86%;
+  padding: 6px 14px;
+  border-radius: 10px;
+  transform: translateX(-50%);
+  background: rgba(0, 0, 0, 0.55);
+  color: #ffffff;
+  font-size: clamp(15px, 2vw, 24px);
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: center;
+  white-space: pre-line;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+  pointer-events: none;
+}
+
+.subtitle-overlay:empty {
+  display: none;
+}
+
+.stepper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.stepper-value {
+  min-width: 46px;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
 }

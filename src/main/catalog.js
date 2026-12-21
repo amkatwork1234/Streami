@@ -123,19 +123,35 @@ export function createCatalogService ({ fetchImpl = globalThis.fetch } = {}) {
     return Object.entries(CATALOGS).map(([id, name]) => ({ id, name }))
   }
 
-  async function fetchCatalog (mediaType = 'movie', catalogId = 'top') {
+  // Extras must follow the manifest's order: genre, search, skip.
+  function catalogUrl (type, catalogId, { genre = '', search = '', skip = 0 } = {}) {
+    const extras = []
+    if (genre) extras.push(`genre=${encodeURIComponent(genre)}`)
+    if (search) extras.push(`search=${encodeURIComponent(search)}`)
+    if (skip > 0) extras.push(`skip=${Math.floor(skip)}`)
+    return `${CINEMETA_BASE}/catalog/${type}/${catalogId}${extras.length ? `/${extras.join('&')}` : ''}.json`
+  }
+
+  function requireGenre (value) {
+    const genre = String(value || '').trim().slice(0, 40)
+    if (!genre) return ''
+    if (!/^[a-z0-9 &+.-]+$/i.test(genre)) throw new Error('That genre is not valid.')
+    return genre
+  }
+
+  async function fetchCatalog (mediaType = 'movie', catalogId = 'top', genre = '') {
     const type = requireMediaType(mediaType)
     if (!Object.hasOwn(CATALOGS, catalogId)) throw new Error('That catalog does not exist.')
-    const payload = await fetchJson(`${CINEMETA_BASE}/catalog/${type}/${catalogId}.json`)
+    const payload = await fetchJson(catalogUrl(type, catalogId, { genre: requireGenre(genre) }))
     const metas = Array.isArray(payload?.metas) ? payload.metas : []
     return metas.map(normalizeListMeta).filter(Boolean)
   }
 
-  async function searchCatalog (mediaType, query) {
+  async function searchCatalog (mediaType, query, genre = '') {
     const type = requireMediaType(mediaType)
     const text = String(query || '').trim().slice(0, 120)
     if (!text) throw new Error('Type something to search for.')
-    const payload = await fetchJson(`${CINEMETA_BASE}/catalog/${type}/top/search=${encodeURIComponent(text)}.json`)
+    const payload = await fetchJson(catalogUrl(type, 'top', { genre: requireGenre(genre), search: text }))
     const metas = Array.isArray(payload?.metas) ? payload.metas : []
     return metas.map(normalizeListMeta).filter(Boolean)
   }

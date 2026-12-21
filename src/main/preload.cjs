@@ -37,10 +37,12 @@ contextBridge.exposeInMainWorld('streami', {
   windowClose: () => ipcRenderer.invoke('window:close'),
   getLibraryMediaInfo: (id) => ipcRenderer.invoke('library:media-info', id),
   onFullscreen: (callback) => subscribe('window:fullscreen', callback),
-  catalogList: (mediaType, catalogId) => ipcRenderer.invoke('catalog:list', mediaType, catalogId),
-  catalogSearch: (mediaType, query) => ipcRenderer.invoke('catalog:search', mediaType, query),
+  catalogList: (mediaType, catalogId, genre) => ipcRenderer.invoke('catalog:list', mediaType, catalogId, genre),
+  catalogSearch: (mediaType, query, genre) => ipcRenderer.invoke('catalog:search', mediaType, query, genre),
   catalogMeta: (mediaType, imdbId) => ipcRenderer.invoke('catalog:meta', mediaType, imdbId),
   catalogStreams: (videoId) => ipcRenderer.invoke('catalog:streams', videoId),
+  animeList: (options) => ipcRenderer.invoke('anime:list', options),
+  animeMeta: (id) => ipcRenderer.invoke('anime:meta', id),
   onState: (callback) => subscribe('state:update', callback),
   onNotice: (callback) => subscribe('notice', callback)
 })

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://images.metahub.space http://127.0.0.1:*; media-src 'self' http://127.0.0.1:* blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://images.metahub.space https://s4.anilist.co http://127.0.0.1:*; media-src 'self' http://127.0.0.1:* blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Streami</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -106,6 +106,9 @@
     <symbol id="i-chevron-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="m6 9 6 6 6-6"/>
     </symbol>
+    <symbol id="i-chevron-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m6 15 6-6 6 6"/>
+    </symbol>
     <symbol id="i-retry" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M20 11a8 8 0 1 0-2.3 6.2"/>
       <path d="M20 5v6h-6"/>
@@ -197,6 +200,7 @@
             <div class="player-card">
               <div class="player-stage">
                 <video id="stream-video" controls playsinline preload="metadata" aria-label="Torrent video player"></video>
+                <div class="subtitle-overlay" id="stream-subtitle-overlay" aria-hidden="true"></div>
                 <div class="player-overlay hidden" id="stream-loader">
                   <span class="spinner" id="stream-spinner" aria-hidden="true"></span>
                   <strong id="stream-loader-title">Connecting to peers…</strong>
@@ -212,7 +216,7 @@
                   <div class="now-titles">
                     <strong id="stream-title">…</strong>
                     <span class="now-sub" id="stream-sub"></span>
-                    <span class="now-sub" id="stream-remaining">Time remaining unavailable</span>
+                    <span class="now-stats" id="stream-stats"></span>
                   </div>
                 </div>
                 <div class="now-actions">
@@ -226,19 +230,40 @@
                 </div>
               </div>
               <div class="subtitle-bar">
-                <div class="audio-group hidden" id="stream-audio-group">
+                <div class="subtitle-group audio-group hidden" id="stream-audio-group">
                   <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-volume"></use></svg>
                   <label class="subtitle-label" for="stream-audio-select">Audio</label>
-                  <select class="subtitle-select audio-select" id="stream-audio-select"></select>
+                  <span class="subtitle-field">
+                    <select class="subtitle-select audio-select" id="stream-audio-select"></select>
+                    <svg class="icon subtitle-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                  </span>
                 </div>
-                <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-subtitles"></use></svg>
-                <label class="subtitle-label" for="stream-subtitle-select">Subtitles</label>
-                <select class="subtitle-select" id="stream-subtitle-select">
-                  <option value="off">Off</option>
-                </select>
-                <button class="icon-btn subtitle-save" type="button" id="stream-subtitle-save" data-action="save-subtitle" data-target="stream" disabled title="Save the selected subtitle" aria-label="Save the selected subtitle">
-                  <svg class="icon"><use href="#i-download"></use></svg>
-                </button>
+                <div class="subtitle-group subtitle-group-main">
+                  <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-subtitles"></use></svg>
+                  <label class="subtitle-label" for="stream-subtitle-select">Subtitles</label>
+                  <span class="subtitle-field">
+                    <select class="subtitle-select" id="stream-subtitle-select">
+                      <option value="off">Off</option>
+                    </select>
+                    <svg class="icon subtitle-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                  </span>
+                  <button class="icon-btn subtitle-save" type="button" id="stream-subtitle-save" data-action="save-subtitle" data-target="stream" disabled title="Save the selected subtitle" aria-label="Save the selected subtitle">
+                    <svg class="icon"><use href="#i-download"></use></svg>
+                  </button>
+                </div>
+                <div class="subtitle-tweaks" role="group" aria-label="Subtitle adjustments">
+                  <div class="tweak-group" role="group" aria-label="Subtitle position">
+                    <button class="icon-btn tweak-btn" type="button" data-action="subtitle-tweak" data-kind="position" data-delta="-2" title="Subtitles lower" aria-label="Subtitles lower"><svg class="icon"><use href="#i-chevron-down"></use></svg></button>
+                    <span class="tweak-value subtitle-position-value">10%</span>
+                    <button class="icon-btn tweak-btn" type="button" data-action="subtitle-tweak" data-kind="position" data-delta="2" title="Subtitles higher" aria-label="Subtitles higher"><svg class="icon"><use href="#i-chevron-up"></use></svg></button>
+                  </div>
+                  <span class="tweak-divider" aria-hidden="true"></span>
+                  <div class="tweak-group" role="group" aria-label="Subtitle timing">
+                    <button class="icon-btn tweak-btn" type="button" data-action="subtitle-tweak" data-kind="sync" data-delta="-0.5" title="Subtitles earlier" aria-label="Subtitles earlier">−</button>
+                    <span class="tweak-value subtitle-sync-value">0.0s</span>
+                    <button class="icon-btn tweak-btn" type="button" data-action="subtitle-tweak" data-kind="sync" data-delta="0.5" title="Subtitles later" aria-label="Subtitles later">+</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -294,12 +319,15 @@
             <div class="catalog-tabs" id="discover-media" role="group" aria-label="Media type">
               <button class="catalog-tab is-active" type="button" data-action="discover-media" data-media="movie">Movies</button>
               <button class="catalog-tab" type="button" data-action="discover-media" data-media="series">Series</button>
+              <button class="catalog-tab" type="button" data-action="discover-media" data-media="anime">Anime</button>
             </div>
             <div class="catalog-tabs" id="discover-tabs" role="group" aria-label="Catalog">
               <button class="catalog-tab is-active" type="button" data-action="discover-catalog" data-catalog="top">Popular</button>
               <button class="catalog-tab" type="button" data-action="discover-catalog" data-catalog="imdbRating">Top rated</button>
             </div>
           </div>
+
+          <div class="genre-tabs" id="discover-genres" role="group" aria-label="Genre"></div>
 
           <div id="discover-status"></div>
           <div class="poster-grid" id="discover-grid"></div>
@@ -329,6 +357,7 @@
           <div class="player-card watch-card">
             <div class="player-stage">
               <video id="local-video" controls playsinline preload="metadata" aria-label="Library video player"></video>
+              <div class="subtitle-overlay" id="local-subtitle-overlay" aria-hidden="true"></div>
               <div class="player-overlay hidden" id="local-loader">
                 <span class="spinner" id="local-spinner" aria-hidden="true"></span>
                 <strong id="local-loader-title">Opening video…</strong>
@@ -336,14 +365,19 @@
               </div>
             </div>
             <div class="subtitle-bar">
-              <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-subtitles"></use></svg>
-              <label class="subtitle-label" for="local-subtitle-select">Subtitles</label>
-              <select class="subtitle-select" id="local-subtitle-select">
-                <option value="off">Off</option>
-              </select>
-              <button class="icon-btn subtitle-save" type="button" id="local-subtitle-save" data-action="save-subtitle" data-target="local" disabled title="Save the selected subtitle" aria-label="Save the selected subtitle">
-                <svg class="icon"><use href="#i-download"></use></svg>
-              </button>
+              <div class="subtitle-group subtitle-group-main">
+                <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-subtitles"></use></svg>
+                <label class="subtitle-label" for="local-subtitle-select">Subtitles</label>
+                <span class="subtitle-field">
+                  <select class="subtitle-select" id="local-subtitle-select">
+                    <option value="off">Off</option>
+                  </select>
+                  <svg class="icon subtitle-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                </span>
+                <button class="icon-btn subtitle-save" type="button" id="local-subtitle-save" data-action="save-subtitle" data-target="local" disabled title="Save the selected subtitle" aria-label="Save the selected subtitle">
+                  <svg class="icon"><use href="#i-download"></use></svg>
+                </button>
+              </div>
             </div>
           </div>
           <div class="watch-details">
@@ -430,6 +464,22 @@
                   <input type="checkbox" id="remember-volume">
                   <span class="switch-track" aria-hidden="true"></span>
                 </label>
+              </div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Subtitle position</strong><span class="settings-detail">Distance from the bottom of the video.</span></div>
+                <div class="stepper">
+                  <button class="btn btn-secondary btn-sm" type="button" data-action="subtitle-tweak" data-kind="position" data-delta="-2" aria-label="Move subtitles down">−</button>
+                  <span class="stepper-value subtitle-position-value">10%</span>
+                  <button class="btn btn-secondary btn-sm" type="button" data-action="subtitle-tweak" data-kind="position" data-delta="2" aria-label="Move subtitles up">+</button>
+                </div>
+              </div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Subtitle sync</strong><span class="settings-detail">Shift subtitles earlier or later.</span></div>
+                <div class="stepper">
+                  <button class="btn btn-secondary btn-sm" type="button" data-action="subtitle-tweak" data-kind="sync" data-delta="-0.5" aria-label="Subtitles earlier">−</button>
+                  <span class="stepper-value subtitle-sync-value">0.0s</span>
+                  <button class="btn btn-secondary btn-sm" type="button" data-action="subtitle-tweak" data-kind="sync" data-delta="0.5" aria-label="Subtitles later">+</button>
+                </div>
               </div>
             </section>
           </div>

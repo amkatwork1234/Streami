@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url'
 import WebTorrent from 'webtorrent'
 import { Server as TrackerServer } from 'bittorrent-tracker'
 import { TorrentService, parseRangeHeader } from '../src/main/torrent-service.js'
+import { createCatalogService } from '../src/main/catalog.js'
+import { createAnimeService } from '../src/main/anime.js'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const ffmpeg = process.env.STREAMI_FFMPEG || path.join(
@@ -397,6 +399,13 @@ async function main () {
           ]
         })
       }
+      if (url.includes('/subtitles/series/tt2560140:1:5.json')) {
+        return jsonResponse({
+          subtitles: [
+            { url: 'https://subs5.strem.io/x/file/4', lang: 'eng', subtitleFileName: 'Attack.on.Titan.S01E05.srt' }
+          ]
+        })
+      }
       if (url === 'https://subs5.strem.io/x/file/2') {
         return fileResponse('1\n00:00:01,000 --> 00:00:02,000\nOnline subtitle\n')
       }
@@ -430,10 +439,107 @@ async function main () {
       assert.equal(seriesSearch.resolvedTitle, 'Game of Thrones')
       assert.equal(seriesSearch.tracks.length, 1)
       assert.equal(seriesSearch.defaultId, seriesSearch.tracks[0].id)
+
+      // Known catalog id (anime): no title guessing, the romaji name is ignored.
+      const animeSearch = await onlineService.searchOnlineSubtitles(target, {
+        hint: '[SubsPlease] Shingeki no Kyojin - 05 (1080p).mkv',
+        preferredLanguage: 'en',
+        imdbId: 'tt2560140',
+        imdbType: 'series'
+      })
+      assert.equal(animeSearch.tracks.length, 1)
     } finally {
       await onlineService.destroy()
     }
     console.log('ok  online subtitles')
+
+    // Catalog requests carry the genre extra in the right order.
+    const requestedUrls = []
+    const catalogService = createCatalogService({
+      fetchImpl: async (url) => {
+        requestedUrls.push(url)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ metas: [{ imdb_id: 'tt0111161', name: 'The Shawshank Redemption', type: 'movie', releaseInfo: '1994' }] })
+        }
+      }
+    })
+    const byGenre = await catalogService.fetchCatalog('movie', 'top', 'Action')
+    assert.equal(byGenre.length, 1)
+    assert.match(requestedUrls.at(-1), /\/catalog\/movie\/top\/genre=Action\.json$/)
+    await catalogService.searchCatalog('series', 'breaking bad', 'Drama')
+    assert.match(requestedUrls.at(-1), /\/catalog\/series\/top\/genre=Drama&search=breaking%20bad\.json$/)
+    await assert.rejects(() => catalogService.fetchCatalog('movie', 'top', 'bad/genre'), /not valid/)
+    console.log('ok  catalog genre extras')
+
+    // Anime discovery maps AniList entries onto IMDb ids.
+    const animeService = createAnimeService({
+      fetchImpl: async (url, init) => {
+        if (url === 'https://graphql.anilist.co') {
+          const body = JSON.parse(init.body)
+          if (body.query.includes('Page')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                data: {
+                  Page: {
+                    media: [{
+                      id: 21,
+                      title: { romaji: 'One Piece', english: 'One Piece' },
+                      startDate: { year: 1999 },
+                      coverImage: { large: 'https://s4.anilist.co/x.jpg' },
+                      averageScore: 88,
+                      episodes: 3,
+                      format: 'TV'
+                    }]
+                  }
+                }
+              })
+            }
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              data: {
+                Media: {
+                  id: 21,
+                  title: { romaji: 'One Piece', english: 'One Piece' },
+                  description: '<i>Pirates</i><br>Adventure',
+                  startDate: { year: 1999 },
+                  coverImage: { large: 'https://s4.anilist.co/x.jpg' },
+                  averageScore: 88,
+                  episodes: 3,
+                  format: 'TV',
+                  genres: ['Action'],
+                  duration: 24
+                }
+              }
+            })
+          }
+        }
+        if (url.includes('/catalog/series/top/search=')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ metas: [{ imdb_id: 'tt0388629', name: 'One Piece', type: 'series', releaseInfo: '1999–' }] })
+          }
+        }
+        throw new Error(`unexpected fetch: ${url}`)
+      }
+    })
+    const animeList = await animeService.listAnime({})
+    assert.equal(animeList.length, 1)
+    assert.equal(animeList[0].id, 'anilist:21')
+    assert.equal(animeList[0].rating, '8.8')
+    const animeMeta = await animeService.getAnimeMeta('anilist:21')
+    assert.equal(animeMeta.imdbId, 'tt0388629')
+    assert.equal(animeMeta.description, 'Pirates Adventure')
+    assert.equal(animeMeta.videos.length, 3)
+    assert.equal(animeMeta.videos[0].id, 'tt0388629:1:1')
+    console.log('ok  anime discovery')
 
     // 11. Download queue: one active slot; pause/cancel promote the next.
     const queueDataDir = path.join(tmpRoot, 'queue-data')

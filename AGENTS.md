@@ -52,6 +52,7 @@ tracker. There is no linter or typechecker; use `node --check` for syntax.
 | `src/main/main.js` | Electron lifecycle, single-instance lock, window, IPC handlers, directories, shutdown with 5.5 s cap. |
 | `src/main/preload.cjs` | Sandboxed `contextBridge` API exposed as `window.streami`; IPC wrapper returns `{ ok, data }` or `{ ok: false, error }`. |
 | `src/main/catalog.js` | Browse feature: movie catalog/search and torrent-option lookup from public JSON services (Cinemeta, Torrentio) via an injected fetch. |
+| `src/main/anime.js` | Anime tab: AniList GraphQL discovery mapped onto IMDb ids (via Cinemeta search) so Torrentio can return torrents. |
 | `src/main/subtitles.js` | Subtitle helpers: file detection, language hints, format sniffing. Extraction/conversion lives in `torrent-service.js`.
 | `src/main/torrent-service.js` | Almost all app logic: WebTorrent client, sessions, `state.json`, downloads, Library, local media server, ffmpeg probing and audio transcode. |
 | `src/renderer/index.html` | Static markup for Browse / Player / Library / Watch views, dialogs, icon sprite. |
@@ -163,13 +164,20 @@ Environment variables:
   renderer attaches it to the `<video>` as a `<track>` with a blob URL.
   Embedded subtitles of a streaming torrent are deliberately not offered:
   ffmpeg would have to demux the entire torrent, downloading all of it.
-  `searchOnlineSubtitles(target, { hint, preferredLanguage })` resolves the
-  release name to an IMDb id via Cinemeta, queries `opensubtitles-v3.strem.io`,
-  scores results (preferred language, release-name tokens), and keeps them in
-  memory per target; `loadSubtitle` accepts `online:<n>` ids resolved from that
-  map, so the renderer never passes URLs. The renderer auto-applies the first
-  suitable track (preferred-language sidecar, else the best online match)
-  until the user chooses something.
+  `searchOnlineSubtitles(target, { hint, preferredLanguage, imdbId, imdbType })`
+  resolves the release name to an IMDb id via Cinemeta, queries
+  `opensubtitles-v3.strem.io`, scores results (preferred language,
+  release-name tokens), and keeps them in memory per target; `loadSubtitle`
+  accepts `online:<n>` ids resolved from that map, so the renderer never passes
+  URLs. When the torrent has catalog metadata (`entity` in the snapshot), its
+  IMDb id is used directly and the episode is parsed from the release name -
+  this is what makes anime subtitles resolve, since romaji release names do not
+  match Cinemeta titles. The renderer auto-applies the first suitable track
+  (preferred-language sidecar, else the best online match) until the user
+  chooses something. The player's subtitle toolbar groups the audio/subtitle
+  selects, the save button and a position/sync adjustment pill;
+  `refreshSubtitleControls()` updates every `.subtitle-position-value` /
+  `.subtitle-sync-value` (player and Settings) and repositions the overlays.
 - **MSE playback**: transcoded stream-player content with a known duration is
   played through Media Source Extensions (`mseStart` in `app.js`). The probe's
   `duration` is declared on the MediaSource, ffmpeg's fragmented MP4 is
@@ -208,10 +216,14 @@ Environment variables:
   Stream-only cleanup on exit follows the same "no download and no library"
   rule.
 - **Browse**: catalogs/search and torrent options come from `catalog.js`
-  (Cinemeta + Torrentio). Loading an option, for movies or series, adds the
-  torrent and returns to the active torrent list - it never opens the player.
-  Files are streamed/downloaded individually there, or all at once with
-  "Download all".
+  (Cinemeta + Torrentio). The catalog supports genre filters (Cinemeta `genre`
+  extra, ordered before `search`) alongside text search. The Anime tab comes
+  from `anime.js` (AniList GraphQL): each title is mapped to an IMDb id with a
+  Cinemeta title search, episodes are exposed as `tt…:1:<n>` (season 1 is
+  assumed, so anime episode torrents are best-effort). Loading an option, for
+  movies or series, adds the torrent and returns to the active torrent list -
+  it never opens the player. Files are streamed/downloaded individually there,
+  or all at once with "Download all".
 - **Settings / cache**: `getCacheInfo()` reports converted-video, codec-probe,
   and stream-only cache usage; `clearCache(target, { keepInfoHash })` clears
   `transcode` / `probe` / `stream` / `all`. Library files, saved `.torrent`
