@@ -91,3 +91,10 @@ Browse and subtitle search.
 See `AGENTS.md` for the project structure, commands and testing notes.
 `npm start` runs the app from source, `npm test` runs the offline smoke test, and
 `npm run dist` builds a release.
+
+On Linux, if the app fails to start because of the Chromium sandbox, run it
+directly with:
+
+```bash
+./node_modules/.bin/electron . --no-sandbox
+```
