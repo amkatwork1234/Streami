@@ -344,7 +344,7 @@ export class TorrentService extends EventEmitter {
     this._existsCache = new Map()
     this._fileProgressCache = new WeakMap()
 
-    this.state = { version: STATE_VERSION, downloads: [], library: [], streamProgress: {} }
+    this.state = { version: STATE_VERSION, downloads: [], library: [], streamProgress: {}, savedTitles: [] }
     this.sessions = new Map()
     this.client = null
     this._server = null
@@ -463,8 +463,60 @@ export class TorrentService extends EventEmitter {
 
   // ---------------------------------------------------------------- state store
 
+  _normalizeSavedTitle (item) {
+    if (!item || typeof item !== 'object') return null
+    const mediaType = String(item.mediaType || '')
+    if (!['movie', 'series', 'anime'].includes(mediaType)) return null
+    const id = String(item.id || '')
+    if (mediaType === 'anime' ? !/^\d+$/.test(id) : !/^tt\d{5,}$/.test(id)) return null
+    const title = String(item.title || item.name || '').trim().slice(0, 200)
+    if (!title) return null
+    let poster = null
+    if (typeof item.poster === 'string') {
+      try {
+        const url = new URL(item.poster)
+        if (url.protocol === 'https:' && POSTER_HOSTS.has(url.hostname.toLowerCase())) {
+          poster = url.toString().slice(0, 500)
+        }
+      } catch {}
+    }
+    return {
+      id,
+      mediaType,
+      title,
+      year: String(item.year || '').trim().slice(0, 20),
+      poster
+    }
+  }
+
+  async toggleSavedTitle (item, list) {
+    if (list !== 'watchlist' && list !== 'favorite') throw new Error('Unknown saved list.')
+    const normalized = this._normalizeSavedTitle(item)
+    if (!normalized) throw new Error('This title cannot be saved.')
+    const existing = this.state.savedTitles.find((entry) => entry.id === normalized.id && entry.mediaType === normalized.mediaType)
+    if (existing) {
+      existing[list] = !existing[list]
+      existing.title = normalized.title
+      existing.year = normalized.year || existing.year
+      existing.poster = normalized.poster || existing.poster
+      if (!existing.watchlist && !existing.favorite) {
+        this.state.savedTitles = this.state.savedTitles.filter((entry) => entry !== existing)
+      }
+    } else {
+      this.state.savedTitles.push({
+        ...normalized,
+        watchlist: list === 'watchlist',
+        favorite: list === 'favorite',
+        addedAt: new Date().toISOString()
+      })
+    }
+    await this._saveState()
+    this._queueUpdate()
+    return { savedTitles: this.state.savedTitles }
+  }
+
   async _loadState () {
-    const fresh = { version: STATE_VERSION, downloads: [], library: [], streamProgress: {} }
+    const fresh = { version: STATE_VERSION, downloads: [], library: [], streamProgress: {}, savedTitles: [] }
     try {
       const raw = await fs.readFile(this.stateFile, 'utf8')
       const parsed = JSON.parse(raw)
@@ -502,7 +554,28 @@ export class TorrentService extends EventEmitter {
         }
       }
 
-      this.state = { version: STATE_VERSION, downloads, library, streamProgress }
+      const savedTitles = []
+      if (Array.isArray(parsed.savedTitles)) {
+        const seen = new Set()
+        for (const item of parsed.savedTitles) {
+          const normalized = this._normalizeSavedTitle(item)
+          if (!normalized) continue
+          const watchlist = Boolean(item.watchlist)
+          const favorite = Boolean(item.favorite)
+          if (!watchlist && !favorite) continue
+          const key = `${normalized.mediaType}:${normalized.id}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          savedTitles.push({
+            ...normalized,
+            watchlist,
+            favorite,
+            addedAt: typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString()
+          })
+        }
+      }
+
+      this.state = { version: STATE_VERSION, downloads, library, streamProgress, savedTitles }
     } catch (error) {
       if (error?.code !== 'ENOENT') {
         this._logError('could not read saved state, starting fresh', error)
@@ -3012,7 +3085,8 @@ export class TorrentService extends EventEmitter {
         platform: process.platform
       },
       torrents,
-      library
+      library,
+      savedTitles: this.state.savedTitles
     }
   }
 

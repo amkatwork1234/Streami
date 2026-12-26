@@ -903,9 +903,82 @@ async function main () {
           }
           assert.equal(fourKOptions[0].quality, '4K', 'Quality filter can select 4K')
           assert.equal(fourKOptions[0].index, '0', '4K option keeps its original stream index')
+          await run("document.querySelector('[data-action=discover-toggle-watchlist]').click()")
+          let watchlistLabel = ''
+          for (let attempt = 0; attempt < 50 && watchlistLabel !== 'In Watchlist'; attempt++) {
+            await wait(100)
+            watchlistLabel = await run("document.querySelector('[data-action=discover-toggle-watchlist]')?.textContent.trim() || ''")
+          }
+          assert.equal(watchlistLabel, 'In Watchlist', 'Watchlist toggle updates the detail button')
+          await run("document.querySelector('[data-action=discover-toggle-favorite]').click()")
+          let favoriteLabel = ''
+          for (let attempt = 0; attempt < 50 && favoriteLabel !== 'Favorited'; attempt++) {
+            await wait(100)
+            favoriteLabel = await run("document.querySelector('[data-action=discover-toggle-favorite]')?.textContent.trim() || ''")
+          }
+          assert.equal(favoriteLabel, 'Favorited', 'Favorite toggle updates the detail button')
+          const savedState = await run("window.streami.getState()")
+          const savedMovie = savedState.data.savedTitles.find((entry) => entry.id === 'tt0000001')
+          assert.equal(savedMovie?.watchlist, true, 'watchlist state is persisted')
+          assert.equal(savedMovie?.favorite, true, 'favorite state is persisted')
+          assert.equal(await run("document.querySelector('#discover-saved [data-saved=watchlist] .saved-count').textContent"), '1', 'Watchlist tab count updates')
+          assert.equal(await run("document.querySelector('#discover-saved [data-saved=favorites] .saved-count').textContent"), '1', 'Favorites tab count updates')
           await run("document.querySelector('[data-action=discover-back]').click()")
           await wait(300)
           assert.equal(await run("document.querySelectorAll('#discover-grid .poster-card').length"), 51, 'Back returns to the movie grid')
+          await run("document.querySelector('[data-action=discover-saved][data-saved=watchlist]').click()")
+          let savedCards = []
+          for (let attempt = 0; attempt < 50 && savedCards.length !== 1; attempt++) {
+            await wait(100)
+            savedCards = await run("[...document.querySelectorAll('#discover-grid .poster-name')].map((node) => node.textContent)")
+          }
+          assert.deepEqual(savedCards, ['Movie 1'], 'Watchlist shows saved titles')
+          assert.equal(await run("document.querySelector('#discover-saved [data-saved=watchlist]').classList.contains('is-active')"), true, 'Watchlist tab is active')
+          assert.equal(await run("document.querySelector('#discover-media [data-media=movie]').classList.contains('is-active')"), false, 'Media tabs are inactive in a saved list')
+          await run("document.querySelector('[data-action=discover-saved][data-saved=favorites]').click()")
+          let favoriteCards = []
+          for (let attempt = 0; attempt < 50 && favoriteCards.length !== 1; attempt++) {
+            await wait(100)
+            favoriteCards = await run("[...document.querySelectorAll('#discover-grid .poster-name')].map((node) => node.textContent)")
+          }
+          assert.deepEqual(favoriteCards, ['Movie 1'], 'Favorites shows saved titles')
+          await run("document.querySelector('#discover-grid .poster-card').click()")
+          let savedDetailLabel = ''
+          for (let attempt = 0; attempt < 50 && savedDetailLabel !== 'In Watchlist'; attempt++) {
+            await wait(100)
+            savedDetailLabel = await run("document.querySelector('[data-action=discover-toggle-watchlist]')?.textContent.trim() || ''")
+          }
+          assert.equal(savedDetailLabel, 'In Watchlist', 'Opening a saved title restores its watchlist state')
+          assert.equal(await run("document.querySelector('[data-action=discover-toggle-favorite]')?.textContent.trim() || ''"), 'Favorited', 'Opening a saved title restores its favorite state')
+          await run("document.querySelector('[data-action=discover-toggle-watchlist]').click()")
+          let removedWatchlist = ''
+          for (let attempt = 0; attempt < 50 && removedWatchlist !== 'Add to Watchlist'; attempt++) {
+            await wait(100)
+            removedWatchlist = await run("document.querySelector('[data-action=discover-toggle-watchlist]')?.textContent.trim() || ''")
+          }
+          assert.equal(removedWatchlist, 'Add to Watchlist', 'Watchlist toggle can remove a saved title')
+          await run("document.querySelector('[data-action=discover-toggle-favorite]').click()")
+          let removedFavorite = ''
+          for (let attempt = 0; attempt < 50 && removedFavorite !== 'Favorite'; attempt++) {
+            await wait(100)
+            removedFavorite = await run("document.querySelector('[data-action=discover-toggle-favorite]')?.textContent.trim() || ''")
+          }
+          assert.equal(removedFavorite, 'Favorite', 'Favorite toggle can remove a saved title')
+          await run("document.querySelector('[data-action=discover-back]').click()")
+          let emptyFavorites = false
+          for (let attempt = 0; attempt < 50 && !emptyFavorites; attempt++) {
+            await wait(100)
+            emptyFavorites = await run("document.querySelector('#discover-status')?.textContent.includes('Your Favorites is empty.') || false")
+          }
+          assert.ok(emptyFavorites, 'Removing the last favorite shows the empty state')
+          await run("document.querySelector('[data-action=discover-saved][data-saved=watchlist]').click()")
+          let emptyWatchlist = false
+          for (let attempt = 0; attempt < 50 && !emptyWatchlist; attempt++) {
+            await wait(100)
+            emptyWatchlist = await run("document.querySelector('#discover-status')?.textContent.includes('Your Watchlist is empty.') || false")
+          }
+          assert.ok(emptyWatchlist, 'Removing the last watchlist item shows the empty state')
+          assert.equal(await run("document.querySelectorAll('#discover-grid .poster-card').length"), 0, 'Empty saved list has no cards')
         } finally {
           await session.defaultSession.protocol.unhandle('https')
         }

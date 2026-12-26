@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('streami', {
   openDataFolder: () => ipcRenderer.invoke('app:open-data'),
   cacheInfo: () => ipcRenderer.invoke('cache:info'),
   clearCache: (target, options) => ipcRenderer.invoke('cache:clear', target, options),
+  toggleSavedTitle: (item, list) => ipcRenderer.invoke('saved:toggle', item, list),
   addMagnet: (magnet, options) => ipcRenderer.invoke('torrent:add-magnet', magnet, options),
   openTorrentFile: () => ipcRenderer.invoke('torrent:open-file'),
   addTorrentFileBuffer: (buffer) => ipcRenderer.invoke('torrent:add-file-buffer', buffer),

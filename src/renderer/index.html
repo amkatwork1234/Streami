@@ -92,6 +92,12 @@
       <circle cx="12" cy="12" r="8.5"/>
       <path d="M12 7.5V12l3 2"/>
     </symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6.5 4.5h11a1 1 0 0 1 1 1v14l-6.5-3.8L5.5 19.5v-14a1 1 0 0 1 1-1Z"/>
+    </symbol>
+    <symbol id="i-heart" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.2a4.3 4.3 0 0 1 7.5 2.6C19.5 15.4 12 20 12 20Z"/>
+    </symbol>
     <symbol id="i-speed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4.5 16.5a8.5 8.5 0 1 1 15 0"/>
       <path d="m12 13 3.5-4.5"/>
@@ -355,6 +361,19 @@
               <button class="catalog-tab is-active" type="button" data-action="discover-catalog" data-catalog="top">Popular</button>
               <button class="catalog-tab" type="button" data-action="discover-catalog" data-catalog="imdbRating">Top rated</button>
             </div>
+          </div>
+
+          <div class="catalog-tabs saved-tabs" id="discover-saved" role="group" aria-label="My lists">
+            <button class="catalog-tab" type="button" data-action="discover-saved" data-saved="watchlist">
+              <svg class="icon"><use href="#i-bookmark"></use></svg>
+              <span>Watchlist</span>
+              <span class="saved-count">0</span>
+            </button>
+            <button class="catalog-tab" type="button" data-action="discover-saved" data-saved="favorites">
+              <svg class="icon"><use href="#i-heart"></use></svg>
+              <span>Favorites</span>
+              <span class="saved-count">0</span>
+            </button>
           </div>
 
           <div class="genre-tabs" id="discover-genres" role="group" aria-label="Genre"></div>

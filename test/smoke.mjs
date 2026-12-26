@@ -1012,7 +1012,55 @@ async function main () {
     }
     console.log('ok  local video library')
 
-    // 12. Large torrent snapshots cap files and fetch the full list on demand.
+    // 12. Saved titles: watchlist and favorites persist and validate input.
+    const savedDataDir = path.join(tmpRoot, 'saved-data')
+    const savedDownloadDir = path.join(tmpRoot, 'saved-downloads')
+    const savedService = new TorrentService({ dataDir: savedDataDir, downloadDir: savedDownloadDir, appVersion: 'test' })
+    await savedService.init()
+    try {
+      const movie = { id: 'tt1234567', mediaType: 'movie', title: 'Saved Movie', year: '2020', poster: 'https://images.metahub.space/poster/medium/abc.jpg' }
+      const added = await savedService.toggleSavedTitle(movie, 'watchlist')
+      assert.equal(added.savedTitles.length, 1)
+      assert.equal(added.savedTitles[0].watchlist, true)
+      assert.equal(added.savedTitles[0].favorite, false)
+      assert.equal(savedService.getSnapshot().savedTitles.length, 1)
+      await savedService.toggleSavedTitle(movie, 'favorite')
+      assert.equal(savedService.getSnapshot().savedTitles[0].favorite, true)
+      assert.equal(savedService.getSnapshot().savedTitles[0].watchlist, true)
+      await savedService.toggleSavedTitle(movie, 'watchlist')
+      assert.equal(savedService.getSnapshot().savedTitles[0].watchlist, false)
+      assert.equal(savedService.getSnapshot().savedTitles[0].favorite, true)
+      const anime = { id: '21', mediaType: 'anime', title: 'Saved Anime', year: '1999', poster: 'https://s4.anilist.co/file/anilistcdn/abc.jpg' }
+      await savedService.toggleSavedTitle(anime, 'watchlist')
+      assert.equal(savedService.getSnapshot().savedTitles.length, 2)
+      const temp = { id: 'tt9999999', mediaType: 'series', title: 'Temp Show' }
+      await savedService.toggleSavedTitle(temp, 'watchlist')
+      assert.equal(savedService.getSnapshot().savedTitles.length, 3)
+      await savedService.toggleSavedTitle(temp, 'watchlist')
+      assert.equal(savedService.getSnapshot().savedTitles.length, 2, 'removing the last list removes the saved title')
+      const badPoster = await savedService.toggleSavedTitle({ ...movie, id: 'tt7654321', poster: 'https://evil.example/p.jpg' }, 'watchlist')
+      assert.equal(badPoster.savedTitles.find((entry) => entry.id === 'tt7654321').poster, null)
+      await assert.rejects(() => savedService.toggleSavedTitle({ id: 'bad', mediaType: 'movie', title: 'Bad' }, 'watchlist'), /cannot be saved/)
+      await assert.rejects(() => savedService.toggleSavedTitle(movie, 'later'), /Unknown saved list/)
+    } finally {
+      await savedService.destroy()
+    }
+    const reloadedSaved = new TorrentService({ dataDir: savedDataDir, downloadDir: savedDownloadDir, appVersion: 'test' })
+    await reloadedSaved.init()
+    try {
+      const saved = reloadedSaved.getSnapshot().savedTitles
+      assert.equal(saved.length, 3)
+      const movieEntry = saved.find((entry) => entry.id === 'tt1234567')
+      assert.equal(movieEntry.favorite, true)
+      assert.equal(movieEntry.watchlist, false)
+      assert.equal(saved.find((entry) => entry.id === '21').mediaType, 'anime')
+      assert.equal(saved.find((entry) => entry.id === 'tt7654321').poster, null)
+    } finally {
+      await reloadedSaved.destroy()
+    }
+    console.log('ok  saved titles')
+
+    // 13. Large torrent snapshots cap files and fetch the full list on demand.
     const fakeFiles = Array.from({ length: 600 }, (_, index) => ({
       name: `file-${index}.mp4`,
       path: `file-${index}.mp4`,

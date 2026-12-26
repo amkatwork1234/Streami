@@ -234,6 +234,7 @@ function registerIpc () {
     }
   })
 
+  registerHandle('saved:toggle', (item, list) => service.toggleSavedTitle(item, list))
   registerHandle('torrent:add-magnet', (magnet, options) => service.addMagnet(magnet, options))
 
   registerHandle('torrent:open-file', async () => {

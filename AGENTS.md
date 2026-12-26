@@ -70,7 +70,7 @@ There is no linter or typechecker; use `node --check` for syntax.
 | `vendor/ffmpeg/linux-x64/` | Bundled static ffmpeg 7.x (76 MB) and its `LICENSE`. Copied to `resources/vendor` by electron-builder `extraResources`. |
 | `release/` | Build output. Gitignored. Contains `Streami-1.0.0.AppImage` and `linux-unpacked/`. |
 | `test/smoke.mjs` | Deterministic end-to-end service test: local seeder + tracker, temp dirs, range streaming. Run with `npm test`. |
-| `test/player-electron.cjs` | Real Electron playback test: MSE playback/seeking, native fullscreen button, Library playback, resume, Continue watching, next episode/autoplay, Library search/sort/filter, local video playback with subtitles, playback speed, audio track selection, catalog/anime pagination and genre filters, torrent option filters, drag-and-drop torrent/magnet adding and magnet protocol handling. Run with `npm run test:player`. |
+| `test/player-electron.cjs` | Real Electron playback test: MSE playback/seeking, native fullscreen button, Library playback, resume, Continue watching, next episode/autoplay, Library search/sort/filter, local video playback with subtitles, playback speed, audio track selection, catalog/anime pagination and genre filters, torrent option filters, Watchlist/Favorites, drag-and-drop torrent/magnet adding and magnet protocol handling. Run with `npm run test:player`. |
 | `HANDOFF.md` | Historical notes from earlier debugging sessions. |
 
 ## Data and directories
@@ -84,7 +84,7 @@ There is no linter or typechecker; use `node --check` for syntax.
 
 Inside `dataDir`:
 
-- `state.json`: `{ version: 1, downloads: [...], library: [...], streamProgress: {...} }`.
+- `state.json`: `{ version: 1, downloads: [...], library: [...], streamProgress: {...}, savedTitles: [...] }`.
   - `downloads[]`: `infoHash`, `name`, `status` (`queued` / `downloading` /
     `paused` / `error`), `startedAt`, `queuedAt`, `fileIndices`, `filesMeta`,
     optional `entity` (`{ id, type, title, poster }` from Browse).
@@ -104,6 +104,10 @@ Inside `dataDir`:
     `{ position, duration, updatedAt }` for torrent files not yet saved to the
     Library. Progress under 5 s or within the last 5% (max 10 s) of the duration
     is cleared; finished downloads move their progress onto the Library entry.
+  - `savedTitles[]`: `id`, `mediaType` (`movie` / `series` / `anime`), `title`,
+    `year`, `poster`, `watchlist`, `favorite`, `addedAt`. Toggling the last list
+    removes the entry; poster URLs are restricted to `images.metahub.space` /
+    `s4.anilist.co`.
 - `torrents/<infoHash>.torrent`: saved torrent metadata for restarting a
   download; needed by `_resumeRecord`.
 - `transcodes/<infoHash>-<fileIndex>[-video][-a<n>]-<size>-<mtime>.mp4`: cached
@@ -371,7 +375,11 @@ Environment variables:
   quality tabs (All / 4K / 1080p / 720p / SD / Other), a provider select
   (including "No provider"), and minimum seeders (Any / 1+ / 5+ / 10+ / 25+ /
   50+). Filtered rows keep their original stream index for loading, the section
-  header shows `X of Y` while filtered, and Clear filters resets all three.
+  header shows `X of Y` while filtered, and Clear filters resets all three. The
+  detail view has Watchlist and Favorite toggles backed by `saved:toggle`
+  (`toggleSavedTitle`); saved titles persist in `state.savedTitles`. Browse has
+  Watchlist and Favorites tabs that list saved titles and open their detail
+  pages even when the title is not in the current catalog page.
 - **Settings / cache**: `getCacheInfo()` reports converted-video, codec-probe,
   and stream-only cache usage; `clearCache(target, { keepInfoHash })` clears
   `transcode` / `probe` / `stream` / `all`. Library files, saved `.torrent`
@@ -517,7 +525,8 @@ and BOMs), audio and HEVC conversion, transcode cache invalidation and
 active-temp preservation, probe caching/retry and probe limits, online
 subtitles (mocked, including subtitle host allowlisting), the download queue
 and queue controls (including the not-ready grace period), snapshot file
-capping and on-demand full file lists, entity metadata (episode
+capping and on-demand full file lists, saved titles (Watchlist/Favorites
+persistence and validation), entity metadata (episode
 renaming including anime-style numbering, poster cache and host allowlist,
 subtitle sidecar
 cleanup/rename), playback progress persistence/clearing/migration, Library
@@ -534,7 +543,8 @@ video playback with sidecar and embedded subtitles and skipped online search
 for local matches, playback speed selector/shortcuts, Picture-in-Picture
 toggle and background playback, Library audio track selection, catalog/anime
 Load more pagination and anime genre filters, torrent option quality/provider/
-minimum-seeder filters and Clear filters, download queue pause/reorder controls,
+minimum-seeder filters and Clear filters, Watchlist/Favorites toggles and saved
+lists, download queue pause/reorder controls,
 drag-and-drop `.torrent`/magnet adding and magnet protocol handling
 (`second-instance` and `open-url`): `npm run test:player` (or
 `./node_modules/.bin/electron --no-sandbox test/player-electron.cjs`).

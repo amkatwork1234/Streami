@@ -2737,6 +2737,13 @@ h1 {
   margin-top: 14px;
 }
 
+.movie-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+
 .genre-chip {
   padding: 3px 10px;
   border-radius: 999px;
@@ -2891,6 +2898,38 @@ h1 {
 
 .browse-controls .catalog-tabs {
   margin: 0;
+}
+
+.saved-tabs {
+  margin: -6px 0 18px;
+}
+
+.saved-tabs .catalog-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  padding: 7px 12px;
+}
+
+.saved-tabs .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.saved-count {
+  min-width: 18px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--overlay);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.saved-tabs .catalog-tab.is-active .saved-count {
+  color: var(--green-ink);
+  background: rgba(88, 204, 2, 0.13);
 }
 
 .episode-section {

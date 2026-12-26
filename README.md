@@ -15,6 +15,8 @@ you have the right to access.
   genre, and load more results a page at a time.
 - **Torrent filters**: narrow a title's torrent options by quality, provider,
   or minimum seeders, then clear the filters to see everything again.
+- **Watchlist and Favorites**: save any Browse title to your Watchlist or
+  Favorites and reopen it from the Browse tabs.
 - **Anime tab** for discovering anime titles, with genre filters and Load more
   pagination.
 - **Stream** a video while it downloads, or **download** it for later.

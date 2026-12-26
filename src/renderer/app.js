@@ -46,6 +46,7 @@
       catalog: 'top',
       genre: '',
       query: '',
+      savedView: '',
       movies: [],
       loading: false,
       loadingMore: false,
@@ -196,6 +197,7 @@
     discoverInput: byId('discover-input'),
     discoverMedia: byId('discover-media'),
     discoverTabs: byId('discover-tabs'),
+    discoverSaved: byId('discover-saved'),
     discoverGenres: byId('discover-genres'),
     discoverStatus: byId('discover-status'),
     discoverGrid: byId('discover-grid'),
@@ -3206,6 +3208,44 @@
 
   const FILE_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
+  function savedTitlesFor (list) {
+    const entries = state.snapshot?.savedTitles || []
+    return entries
+      .filter((entry) => list === 'watchlist' ? entry.watchlist : entry.favorite)
+      .sort((a, b) => new Date(b.addedAt).getTime() - new Date(a.addedAt).getTime())
+  }
+
+  function savedEntryFor (item) {
+    if (!item) return null
+    const mediaType = item.mediaType || state.discover.mediaType
+    return (state.snapshot?.savedTitles || []).find((entry) => entry.id === item.id && entry.mediaType === mediaType) || null
+  }
+
+  function savedDiscoverItem (entry) {
+    return {
+      id: entry.id,
+      name: entry.title,
+      year: entry.year || '',
+      poster: entry.poster || null,
+      rating: null,
+      mediaType: entry.mediaType
+    }
+  }
+
+  function discoverSavedPayload () {
+    const discover = state.discover
+    const item = discover.selected
+    if (!item) return null
+    const meta = discover.meta
+    return {
+      id: item.id,
+      mediaType: discover.mediaType,
+      title: meta?.name || item.name,
+      year: meta?.year || item.year || '',
+      poster: meta?.poster || item.poster || null
+    }
+  }
+
   function markDiscoverDirty () {
     state.discover.dirty = true
     if (state.view === 'discover') renderDiscoverView()
@@ -3242,6 +3282,7 @@
   async function loadCatalog (catalogId = state.discover.catalog, { search = '', genre = state.discover.genre } = {}) {
     const discover = state.discover
     discover.catalog = catalogId
+    discover.savedView = ''
     discover.query = search
     discover.genre = normalizeDiscoverGenre(discover.mediaType, genre)
     discover.movies = []
@@ -3285,7 +3326,7 @@
 
   async function loadMoreCatalog () {
     const discover = state.discover
-    if (discover.loading || discover.loadingMore || !discover.hasMore || discover.selected || discover.error) return
+    if (discover.savedView || discover.loading || discover.loadingMore || !discover.hasMore || discover.selected || discover.error) return
     discover.loadingMore = true
     markDiscoverDirty()
     const seq = discover.listSeq
@@ -3320,11 +3361,15 @@
     }
   }
 
-  function openDiscoverTitle (id) {
+  function openDiscoverTitle (id, mediaType = null) {
     const discover = state.discover
-    const item = discover.movies.find((movie) => movie.id === id)
+    const targetType = ['movie', 'series', 'anime'].includes(mediaType) ? mediaType : discover.mediaType
+    const saved = (state.snapshot?.savedTitles || []).find((entry) => entry.id === id && entry.mediaType === targetType)
+    const catalogItem = discover.mediaType === targetType ? discover.movies.find((movie) => movie.id === id) : null
+    const item = catalogItem || (saved ? savedDiscoverItem(saved) : null)
     if (!item) return
 
+    discover.mediaType = targetType
     discover.selected = item
     discover.meta = null
     discover.metaLoading = true
@@ -3456,8 +3501,15 @@
 
   function renderGenreTabs () {
     if (!els.discoverGenres) return
-    const current = state.discover.genre
-    const genres = state.discover.mediaType === 'anime' ? ANIME_GENRES : GENRES
+    const discover = state.discover
+    if (discover.savedView) {
+      els.discoverGenres.classList.add('hidden')
+      els.discoverGenres.innerHTML = ''
+      return
+    }
+    els.discoverGenres.classList.remove('hidden')
+    const current = discover.genre
+    const genres = discover.mediaType === 'anime' ? ANIME_GENRES : GENRES
     els.discoverGenres.innerHTML = ['', ...genres]
       .map((genre) => `<button class="catalog-tab genre-tab${genre === current ? ' is-active' : ''}" type="button" data-action="discover-genre" data-genre="${esc(genre)}">${genre ? esc(genre) : 'All genres'}</button>`)
       .join('')
@@ -3465,11 +3517,20 @@
 
   function renderDiscoverTabs () {
     const discover = state.discover
+    const savedView = discover.savedView
     for (const tab of els.discoverMedia.querySelectorAll('[data-media]')) {
-      tab.classList.toggle('is-active', tab.dataset.media === discover.mediaType)
+      tab.classList.toggle('is-active', !savedView && tab.dataset.media === discover.mediaType)
     }
     for (const tab of els.discoverTabs.querySelectorAll('[data-catalog]')) {
-      tab.classList.toggle('is-active', !discover.query && tab.dataset.catalog === discover.catalog)
+      tab.classList.toggle('is-active', !savedView && !discover.query && tab.dataset.catalog === discover.catalog)
+    }
+    if (els.discoverSaved) {
+      const counts = { watchlist: savedTitlesFor('watchlist').length, favorites: savedTitlesFor('favorites').length }
+      for (const tab of els.discoverSaved.querySelectorAll('[data-saved]')) {
+        tab.classList.toggle('is-active', tab.dataset.saved === savedView)
+        const count = tab.querySelector('.saved-count')
+        if (count) count.textContent = String(counts[tab.dataset.saved] || 0)
+      }
     }
   }
 
@@ -3477,6 +3538,18 @@
     const discover = state.discover
     if (discover.selected) {
       els.discoverStatus.innerHTML = ''
+      return
+    }
+    if (discover.savedView) {
+      const entries = savedTitlesFor(discover.savedView)
+      if (entries.length === 0) {
+        const label = discover.savedView === 'watchlist'
+          ? 'Your Watchlist is empty. Open a title and choose Add to Watchlist.'
+          : 'Your Favorites is empty. Open a title and choose Favorite.'
+        els.discoverStatus.innerHTML = `<div class="catalog-note"><span>${esc(label)}</span></div>`
+      } else {
+        els.discoverStatus.innerHTML = ''
+      }
       return
     }
     if (discover.loading) {
@@ -3498,7 +3571,15 @@
 
   function renderDiscoverGrid () {
     const discover = state.discover
-    if (discover.selected || discover.loading || discover.error) {
+    if (discover.selected) {
+      els.discoverGrid.innerHTML = ''
+      return
+    }
+    if (discover.savedView) {
+      els.discoverGrid.innerHTML = savedTitlesFor(discover.savedView).map((entry) => renderPosterCard(savedDiscoverItem(entry))).join('')
+      return
+    }
+    if (discover.loading || discover.error) {
       els.discoverGrid.innerHTML = ''
       return
     }
@@ -3508,7 +3589,7 @@
   function renderDiscoverMore () {
     if (!els.discoverMore) return
     const discover = state.discover
-    if (discover.selected || discover.loading || discover.error || !discover.hasMore || discover.movies.length === 0) {
+    if (discover.savedView || discover.selected || discover.loading || discover.error || !discover.hasMore || discover.movies.length === 0) {
       els.discoverMore.innerHTML = ''
       return
     }
@@ -3517,7 +3598,7 @@
 
   function renderPosterCard (movie) {
     return `
-      <button class="poster-card" type="button" data-action="discover-open" data-id="${esc(movie.id)}">
+      <button class="poster-card" type="button" data-action="discover-open" data-id="${esc(movie.id)}" data-media="${esc(movie.mediaType || state.discover.mediaType)}">
         <span class="poster-art${movie.poster ? '' : ' is-missing'}" data-poster-box>
           ${movie.poster ? `<img data-poster src="${esc(movie.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}
           <span class="poster-fallback">${icon('film')}</span>
@@ -3549,6 +3630,9 @@
     const genres = Array.isArray(meta?.genres) ? meta.genres : []
     const plot = meta?.description || (discover.metaLoading ? 'Loading details…' : 'No description available.')
     const isSeries = discover.mediaType === 'series' || (discover.mediaType === 'anime' && meta?.type === 'series')
+    const savedEntry = savedEntryFor(item)
+    const inWatchlist = Boolean(savedEntry?.watchlist)
+    const isFavorite = Boolean(savedEntry?.favorite)
 
     els.discoverDetail.innerHTML = `
       <div class="movie-detail">
@@ -3563,6 +3647,10 @@
             <div class="movie-meta">${facts.map((fact) => `<span>${esc(fact)}</span>`).join('')}</div>
             <p class="movie-plot">${esc(plot)}</p>
             ${genres.length ? `<div class="genre-row">${genres.map((genre) => `<span class="genre-chip">${esc(genre)}</span>`).join('')}</div>` : ''}
+            <div class="movie-actions">
+              <button class="btn ${inWatchlist ? 'btn-primary' : 'btn-secondary'}" type="button" data-action="discover-toggle-watchlist" aria-pressed="${inWatchlist}">${icon('bookmark')}${inWatchlist ? 'In Watchlist' : 'Add to Watchlist'}</button>
+              <button class="btn ${isFavorite ? 'btn-primary' : 'btn-secondary'}" type="button" data-action="discover-toggle-favorite" aria-pressed="${isFavorite}">${icon('heart')}${isFavorite ? 'Favorited' : 'Favorite'}</button>
+            </div>
             ${discover.metaError ? `<p class="field-error">${esc(discover.metaError)}</p>` : ''}
           </div>
         </div>
@@ -4498,7 +4586,8 @@
         break
       case 'discover-media': {
         const mediaType = target.dataset.media
-        if (!mediaType || mediaType === state.discover.mediaType) break
+        if (!mediaType) break
+        if (mediaType === state.discover.mediaType && !state.discover.savedView) break
         state.discover.mediaType = mediaType
         els.discoverInput.value = ''
         loadCatalog(state.discover.catalog)
@@ -4515,8 +4604,37 @@
         await loadMoreCatalog()
         break
       case 'discover-open':
-        if (target.dataset.id) openDiscoverTitle(target.dataset.id)
+        if (target.dataset.id) openDiscoverTitle(target.dataset.id, target.dataset.media || null)
         break
+      case 'discover-saved': {
+        const saved = target.dataset.saved
+        if (!saved) break
+        resetDiscoverDetail(state.discover)
+        state.discover.savedView = saved
+        markDiscoverDirty()
+        break
+      }
+      case 'discover-toggle-watchlist':
+      case 'discover-toggle-favorite': {
+        const payload = discoverSavedPayload()
+        if (!payload) break
+        const list = target.dataset.action === 'discover-toggle-watchlist' ? 'watchlist' : 'favorite'
+        target.disabled = true
+        try {
+          await invoke('toggleSavedTitle', payload, list)
+          await refreshState()
+          markDiscoverDirty()
+          const entry = savedEntryFor(payload)
+          const active = Boolean(entry?.[list])
+          const label = list === 'watchlist' ? 'Watchlist' : 'Favorites'
+          showToast(active ? `Added to ${label}.` : `Removed from ${label}.`, 'success')
+        } catch (error) {
+          showToast(error.message, 'error')
+        } finally {
+          if (target.isConnected) target.disabled = false
+        }
+        break
+      }
       case 'discover-back':
         closeDiscoverTitle()
         break
