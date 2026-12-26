@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { TorrentService } from './torrent-service.js'
 import { createCatalogService } from './catalog.js'
 import { createAnimeService } from './anime.js'
+import { collectMagnetUrls, extractMagnetUrl } from './magnet-links.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const projectRoot = path.resolve(__dirname, '..', '..')
@@ -18,6 +19,8 @@ let downloadDir = null
 let dataDir = null
 let tray = null
 let settingsFile = null
+let rendererReady = false
+const pendingMagnets = []
 const appSettings = { closeToTray: false, maxActiveDownloads: 2, windowBounds: null }
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
@@ -52,6 +55,44 @@ function sendToWindow (channel, payload) {
   contents.send(channel, payload)
 }
 
+function flushPendingMagnets () {
+  if (!rendererReady || !mainWindow || mainWindow.isDestroyed()) return
+  const contents = mainWindow.webContents
+  if (contents.isDestroyed()) return
+  while (pendingMagnets.length > 0) {
+    contents.send('app:open-magnet', pendingMagnets.shift())
+  }
+}
+
+function queueMagnet (url) {
+  const magnet = extractMagnetUrl(url)
+  if (!magnet) return
+  if (!pendingMagnets.includes(magnet)) pendingMagnets.push(magnet)
+  showMainWindow()
+  flushPendingMagnets()
+}
+
+function registerMagnetProtocol () {
+  try {
+    if (process.defaultApp) {
+      let entry = ''
+      for (let index = 1; index < process.argv.length; index++) {
+        const arg = process.argv[index]
+        if (arg && !arg.startsWith('-')) {
+          entry = path.resolve(arg)
+          break
+        }
+      }
+      if (entry !== projectRoot) return
+      app.setAsDefaultProtocolClient('magnet', process.execPath, [projectRoot])
+    } else {
+      app.setAsDefaultProtocolClient('magnet')
+    }
+  } catch (error) {
+    console.error('[streami] could not register magnet handler', error)
+  }
+}
+
 async function loadSettings () {
   settingsFile = path.join(dataDir, 'settings.json')
   try {
@@ -82,6 +123,7 @@ async function saveSettings () {
 function showMainWindow () {
   if (!mainWindow || mainWindow.isDestroyed()) return
   if (mainWindow.isMinimized()) mainWindow.restore()
+  if (!mainWindow.isVisible() && mainWindow.webContents.isLoading()) return
   mainWindow.show()
   mainWindow.focus()
 }
@@ -126,6 +168,13 @@ function updateTray () {
     tray = null
     appSettings.closeToTray = false
   }
+}
+
+async function readFileWithLimit (filePath, limit, tooLargeMessage) {
+  const stat = await fs.stat(filePath)
+  if (!stat.isFile()) throw new Error('That is not a file.')
+  if (stat.size > limit) throw new Error(tooLargeMessage)
+  return fs.readFile(filePath)
 }
 
 function cleanError (error, fallback = 'Something went wrong.') {
@@ -175,10 +224,7 @@ function registerIpc () {
     if (patch && typeof patch.closeToTray === 'boolean') appSettings.closeToTray = patch.closeToTray
     if (patch && Number.isInteger(patch.maxActiveDownloads)) {
       appSettings.maxActiveDownloads = Math.max(1, Math.min(5, patch.maxActiveDownloads))
-      if (service) {
-        service.maxActiveDownloads = appSettings.maxActiveDownloads
-        service._pumpDownloads()
-      }
+      if (service) service.setMaxActiveDownloads(appSettings.maxActiveDownloads)
     }
     updateTray()
     await saveSettings()
@@ -200,20 +246,52 @@ function registerIpc () {
     if (result.canceled || result.filePaths.length === 0) return { canceled: true }
 
     const filePath = result.filePaths[0]
-    const buffer = await fs.readFile(filePath)
+    const buffer = await readFileWithLimit(filePath, 20 * 1024 * 1024, 'This .torrent file is too large.')
     const added = await service.addTorrentFile(buffer)
     return { canceled: false, ...added }
   })
 
+  registerHandle('torrent:add-file-buffer', (buffer) => {
+    if (!(buffer instanceof ArrayBuffer) && !ArrayBuffer.isView(buffer)) {
+      throw new Error('No torrent file data was provided.')
+    }
+    const bytes = buffer instanceof ArrayBuffer
+      ? Buffer.from(new Uint8Array(buffer))
+      : Buffer.from(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength))
+    return service.addTorrentFile(bytes)
+  })
+
+  registerHandle('torrent:files', (infoHash) => service.getTorrentFiles(infoHash))
   registerHandle('torrent:stream', (infoHash, fileIndex, options) => service.streamFile(infoHash, fileIndex, options))
   registerHandle('torrent:download', (infoHash, fileIndices) => service.downloadFiles(infoHash, fileIndices))
   registerHandle('torrent:pause', (infoHash) => service.pauseDownload(infoHash))
   registerHandle('torrent:resume', (infoHash) => service.resumeDownload(infoHash))
+  registerHandle('torrent:queue-move', (infoHash, direction) => service.moveDownloadInQueue(infoHash, direction))
   registerHandle('torrent:retry', (infoHash) => service.retryDownload(infoHash))
   registerHandle('torrent:retry-peers', (infoHash) => service.retryPeers(infoHash))
   registerHandle('torrent:remove', (infoHash) => service.removeTorrent(infoHash))
+  registerHandle('library:add-local-video', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Add a video to your Library',
+      buttonLabel: 'Add video',
+      properties: ['openFile'],
+      filters: [{
+        name: 'Video files',
+        extensions: ['mp4', 'm4v', 'mkv', 'webm', 'mov', 'ogv', 'ogm', 'avi', 'wmv', 'flv', 'mpg', 'mpeg', 'ts', 'm2ts', '3gp', '3g2', 'vob']
+      }]
+    })
+    if (result.canceled || result.filePaths.length === 0) return { canceled: true }
+    const added = await service.addLocalVideo(result.filePaths[0])
+    return { canceled: false, ...added }
+  })
   registerHandle('library:delete', (id) => service.deleteLibraryItem(id))
-  registerHandle('library:media-info', (id) => service.getLibraryMediaInfo(id))
+  registerHandle('library:show-in-folder', (id) => {
+    const filePath = service.getLibraryItemPath(id)
+    shell.showItemInFolder(filePath)
+    return true
+  })
+  registerHandle('library:media-info', (id, options) => service.getLibraryMediaInfo(id, options))
+  registerHandle('playback:set-progress', (target, position, duration) => service.setPlaybackProgress(target, position, duration))
 
   // Allow leaving window fullscreen if the window manager entered it.
   registerHandle('window:set-fullscreen', (value) => {
@@ -253,7 +331,7 @@ function registerIpc () {
     })
     if (result.canceled || result.filePaths.length === 0) return { canceled: true }
     const filePath = result.filePaths[0]
-    const buffer = await fs.readFile(filePath)
+    const buffer = await readFileWithLimit(filePath, 10 * 1024 * 1024, 'That subtitle file is too large.')
     const subtitle = await service.subtitleFromFile(filePath, buffer)
     return { canceled: false, ...subtitle }
   })
@@ -279,10 +357,12 @@ function registerIpc () {
   const catalog = createCatalogService({ fetchImpl: (url, init) => net.fetch(url, init) })
   const anime = createAnimeService({ fetchImpl: (url, init) => net.fetch(url, init) })
   registerHandle('catalog:list', (mediaType, catalogId, genre) => catalog.fetchCatalog(mediaType, catalogId, genre))
+  registerHandle('catalog:list-page', (mediaType, catalogId, genre, options) => catalog.fetchCatalogPage(mediaType, catalogId, genre, options))
   registerHandle('catalog:search', (mediaType, query, genre) => catalog.searchCatalog(mediaType, query, genre))
   registerHandle('catalog:meta', (mediaType, imdbId) => catalog.fetchMeta(mediaType, imdbId))
   registerHandle('catalog:streams', (videoId) => catalog.fetchStreams(videoId))
   registerHandle('anime:list', (options) => anime.listAnime(options))
+  registerHandle('anime:list-page', (options) => anime.listAnimePage(options))
   registerHandle('anime:meta', (id) => anime.getAnimeMeta(id))
 }
 
@@ -310,6 +390,13 @@ function createWindow () {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (url !== mainWindow.webContents.getURL()) event.preventDefault()
+  })
+  mainWindow.webContents.on('did-start-loading', () => {
+    rendererReady = false
+  })
+  mainWindow.webContents.on('did-finish-load', () => {
+    rendererReady = true
+    flushPendingMagnets()
   })
 
   mainWindow.once('ready-to-show', () => {
@@ -362,6 +449,7 @@ function createWindow () {
 
   mainWindow.on('closed', () => {
     mainWindow = null
+    rendererReady = false
   })
 
   // "Close to tray": hide instead of closing when the tray exists, so the app
@@ -396,6 +484,7 @@ function createWindow () {
 async function start () {
   await app.whenReady()
   app.setAppUserModelId('app.streami.desktop')
+  registerMagnetProtocol()
 
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
 
@@ -426,6 +515,7 @@ async function start () {
     return
   }
 
+  for (const magnet of collectMagnetUrls(process.argv)) queueMagnet(magnet)
   createWindow()
   updateTray()
 }
@@ -435,11 +525,14 @@ const hasSingleInstanceLock = app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) {
   app.quit()
 } else {
-  app.on('second-instance', () => {
-    if (!mainWindow) return
-    if (mainWindow.isMinimized()) mainWindow.restore()
-    mainWindow.show()
-    mainWindow.focus()
+  app.on('second-instance', (_event, commandLine) => {
+    showMainWindow()
+    for (const magnet of collectMagnetUrls(commandLine)) queueMagnet(magnet)
+  })
+
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    queueMagnet(url)
   })
 
   app.on('window-all-closed', () => {

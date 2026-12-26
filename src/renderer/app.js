@@ -3,6 +3,14 @@
 
   const FILE_PREVIEW_LIMIT = 40
   const GENRES = ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Thriller', 'War', 'Western']
+  const ANIME_GENRES = ['Action', 'Adventure', 'Comedy', 'Drama', 'Ecchi', 'Fantasy', 'Horror', 'Mahou Shoujo', 'Mecha', 'Music', 'Mystery', 'Psychological', 'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Supernatural', 'Thriller']
+  const TORRENT_QUALITIES = ['4K', '1080p', '720p', 'SD', 'Other']
+  const TORRENT_SEEDER_FILTERS = [0, 1, 5, 10, 25, 50]
+  const DIRECT_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac'])
+  const RESUME_MIN_SECONDS = 5
+  const RESUME_END_MARGIN = 10
+  const PROGRESS_SAVE_INTERVAL = 5000
+  const NEXT_UP_DELAY_SECONDS = 5
   const api = window.streami
 
   const state = {
@@ -23,7 +31,13 @@
     localLoaderMode: 'hidden',
     expanded: new Set(),
     expandedSeries: new Set(),
+    libraryView: {
+      query: '',
+      filter: 'all',
+      sort: 'recent'
+    },
     fileOrder: new Map(),
+    fullTorrentFiles: new Map(),
     modal: null,
     addBusy: false,
     openBusy: false,
@@ -34,6 +48,10 @@
       query: '',
       movies: [],
       loading: false,
+      loadingMore: false,
+      hasMore: false,
+      page: 1,
+      nextSkip: 0,
       error: null,
       listSeq: 0,
       selected: null,
@@ -47,11 +65,24 @@
       streamsLoading: false,
       streamsError: null,
       streamsLabel: '',
+      streamFilters: { quality: '', provider: '', minSeeders: 0 },
       streamSeq: 0,
       dirty: false
     },
     playerFilesKey: null,
+    libraryRenderKey: null,
+    audioTracksKey: null,
+    localAudioTracksKey: null,
+    playbackProgress: {
+      stream: { started: false, lastSentAt: 0, lastPosition: 0 },
+      local: { started: false, lastSentAt: 0, lastPosition: 0 }
+    },
+    nextUp: {
+      stream: { timer: null, target: null, remaining: 0 },
+      local: { timer: null, target: null, remaining: 0 }
+    },
     scrollToTorrent: null,
+    dragDepth: 0,
     theme: 'day',
     mse: {
       active: false,
@@ -121,27 +152,45 @@
     streamSubtitleSave: byId('stream-subtitle-save'),
     streamAudioGroup: byId('stream-audio-group'),
     streamAudioSelect: byId('stream-audio-select'),
+    streamSpeedSelect: byId('stream-speed-select'),
     streamSubtitleOverlay: byId('stream-subtitle-overlay'),
+    streamNextUp: byId('stream-next-up'),
+    streamNextButton: byId('stream-next-button'),
     streamDownloadSub: byId('stream-download-sub'),
+    streamPipButton: byId('stream-pip-button'),
     playerFiles: byId('player-files'),
     closeToTray: byId('close-to-tray'),
     maxDownloads: byId('max-downloads'),
     subtitleLanguage: byId('subtitle-language'),
+    subtitleSize: byId('subtitle-size'),
+    subtitleBackground: byId('subtitle-background'),
     rememberVolume: byId('remember-volume'),
     torrentList: byId('torrent-list'),
+    libraryToolbar: byId('library-toolbar'),
+    librarySearch: byId('library-search'),
+    libraryFilter: byId('library-filter'),
+    librarySort: byId('library-sort'),
     libraryBody: byId('library-body'),
     localVideo: byId('local-video'),
     localRemaining: byId('local-remaining'),
+    localAudioGroup: byId('local-audio-group'),
+    localAudioSelect: byId('local-audio-select'),
     localSubtitleSelect: byId('local-subtitle-select'),
     localSubtitleSave: byId('local-subtitle-save'),
+    localSpeedSelect: byId('local-speed-select'),
+    localPipButton: byId('local-pip-button'),
+    localPipLabel: byId('local-pip-label'),
     localSubtitleOverlay: byId('local-subtitle-overlay'),
+    localNextUp: byId('local-next-up'),
     localLoader: byId('local-loader'),
     localSpinner: byId('local-spinner'),
     localLoaderTitle: byId('local-loader-title'),
     localLoaderSub: byId('local-loader-sub'),
     watchTitle: byId('watch-title'),
     watchMeta: byId('watch-meta'),
+    watchNextButton: byId('watch-next-button'),
     toastStack: byId('toast-stack'),
+    dropOverlay: byId('drop-overlay'),
     modalRoot: byId('modal-root'),
     discoverForm: byId('discover-form'),
     discoverInput: byId('discover-input'),
@@ -150,6 +199,7 @@
     discoverGenres: byId('discover-genres'),
     discoverStatus: byId('discover-status'),
     discoverGrid: byId('discover-grid'),
+    discoverMore: byId('discover-more'),
     discoverDetail: byId('discover-detail'),
     settingsBody: byId('settings-body'),
     boot: byId('boot')
@@ -290,6 +340,313 @@
 
   function findTorrent (hash) {
     return state.snapshot?.torrents.find((torrent) => torrent.infoHash === hash) || null
+  }
+
+  function torrentFilesFor (torrent) {
+    if (!torrent) return []
+    const full = state.fullTorrentFiles.get(torrent.infoHash)
+    if (!full) return torrent.files || []
+    if (Number.isFinite(torrent.filesTotal) && full.filesTotal !== torrent.filesTotal) return torrent.files || []
+    const snapshotFiles = torrent.files || []
+    if (snapshotFiles.length >= full.files.length) return snapshotFiles
+    const byIndex = new Map(snapshotFiles.map((file) => [file.index, file]))
+    return full.files.map((file) => byIndex.get(file.index) || file)
+  }
+
+  async function loadTorrentFiles (hash) {
+    const torrent = findTorrent(hash)
+    if (!torrent || !torrent.filesTruncated) return torrentFilesFor(torrent)
+    if (state.fullTorrentFiles.has(hash)) return torrentFilesFor(torrent)
+    const key = `files:${hash}`
+    if (state.pending.has(key)) return torrentFilesFor(torrent)
+    state.pending.add(key)
+    try {
+      const result = await invoke('torrentFiles', hash)
+      if (Array.isArray(result?.files)) {
+        state.fullTorrentFiles.set(hash, {
+          files: result.files,
+          filesTotal: Number.isFinite(result.filesTotal) ? result.filesTotal : result.files.length
+        })
+        state.fileOrder.delete(hash)
+      }
+    } catch (error) {
+      showToast(error.message, 'error')
+    } finally {
+      state.pending.delete(key)
+    }
+    return torrentFilesFor(findTorrent(hash) || torrent)
+  }
+
+  // ------------------------------------------------------- playback progress
+
+  function resumeTimeFor (position, duration) {
+    const pos = Number(position)
+    const dur = Number(duration)
+    if (!Number.isFinite(pos) || pos < RESUME_MIN_SECONDS) return 0
+    if (Number.isFinite(dur) && dur > 0) {
+      const margin = Math.min(RESUME_END_MARGIN, dur * 0.05)
+      if (pos >= dur - margin) return 0
+      return Math.min(pos, Math.max(0, dur - 0.5))
+    }
+    return pos
+  }
+
+  function playbackVideo (key) {
+    return key === 'stream' ? els.streamVideo : els.localVideo
+  }
+
+  function streamPlaybackTarget () {
+    const stream = state.activeStream
+    if (!stream) return null
+    if (stream.local && stream.entryId) return { kind: 'library', id: stream.entryId }
+    if (stream.infoHash && Number.isInteger(stream.fileIndex)) {
+      return { kind: 'torrent', infoHash: stream.infoHash, fileIndex: stream.fileIndex }
+    }
+    return null
+  }
+
+  function localPlaybackTarget () {
+    return state.localPlayback?.id ? { kind: 'library', id: state.localPlayback.id } : null
+  }
+
+  function playbackTarget (key) {
+    return key === 'stream' ? streamPlaybackTarget() : localPlaybackTarget()
+  }
+
+  function playbackDuration (key) {
+    const video = playbackVideo(key)
+    if (Number.isFinite(video.duration) && video.duration > 0) return video.duration
+    if (key === 'stream') {
+      const stream = state.activeStream
+      if (Number.isFinite(stream?.duration) && stream.duration > 0) return stream.duration
+    } else if (Number.isFinite(state.localPlayback?.duration) && state.localPlayback.duration > 0) {
+      return state.localPlayback.duration
+    }
+    return 0
+  }
+
+  function resetProgressTracking (key) {
+    const tracker = state.playbackProgress[key]
+    tracker.started = false
+    tracker.lastSentAt = 0
+    tracker.lastPosition = 0
+  }
+
+  function savePlaybackProgress (key, { force = false } = {}) {
+    const tracker = state.playbackProgress[key]
+    if (!tracker.started) return
+    const target = playbackTarget(key)
+    if (!target) return
+    const video = playbackVideo(key)
+    const position = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0
+    const duration = playbackDuration(key)
+    const now = Date.now()
+    if (!force && now - tracker.lastSentAt < PROGRESS_SAVE_INTERVAL) return
+    if (!force && position < 1) return
+    if (force && position < 1 && tracker.lastPosition < 1) return
+    tracker.lastPosition = position
+    tracker.lastSentAt = now
+    invoke('setPlaybackProgress', target, position, duration).catch(() => {})
+  }
+
+  function clearPlaybackProgress (key) {
+    const tracker = state.playbackProgress[key]
+    const target = playbackTarget(key)
+    tracker.started = false
+    tracker.lastPosition = 0
+    tracker.lastSentAt = Date.now()
+    if (!target) return
+    invoke('setPlaybackProgress', target, 0, playbackDuration(key)).catch(() => {})
+  }
+
+  function continueWatchingEntries (library) {
+    return library
+      .map((entry) => {
+        if (!entry.canPlay || !entry.url) return null
+        const resume = resumeTimeFor(entry.progress, entry.duration)
+        return resume > 0 ? { entry, resume } : null
+      })
+      .filter(Boolean)
+      .sort((a, b) => new Date(b.entry.lastPlayedAt || b.entry.addedAt).getTime() - new Date(a.entry.lastPlayedAt || a.entry.addedAt).getTime())
+  }
+
+  // ------------------------------------------------------------ next episode
+
+  function episodeTag (entry) {
+    const episode = parseEntryEpisode(entry)
+    return episode
+      ? `S${String(episode.season).padStart(2, '0')}E${String(episode.episode).padStart(2, '0')}`
+      : ''
+  }
+
+  function parseEpisodeFromName (name) {
+    const text = String(name || '')
+    const sxe = /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,2})(?=[^a-z0-9]|$)/i.exec(text)
+    if (sxe) return { season: Number(sxe[1]), episode: Number(sxe[2]) }
+    const x = /(?:^|[^0-9])(\d{1,2})x(\d{1,2})(?=[^0-9]|$)/i.exec(text)
+    if (x) return { season: Number(x[1]), episode: Number(x[2]) }
+    const dash = /(?:^|[\s._-])-\s*(\d{1,3})(?:\D|$)/.exec(text.replace(/\.[a-z0-9]{2,5}$/i, ''))
+    return dash ? { season: 1, episode: Number(dash[1]) } : null
+  }
+
+  function nextLibraryEpisode (entryId) {
+    const library = state.snapshot?.library || []
+    for (const group of groupLibrary(library)) {
+      if (!group.isSeries) continue
+      const index = group.entries.findIndex((item) => item.id === entryId)
+      if (index < 0) continue
+      return group.entries.slice(index + 1).find((item) => item.canPlay && item.url) || null
+    }
+    return null
+  }
+
+  function nextStreamFile () {
+    const stream = state.activeStream
+    if (!stream || stream.local) return null
+    const torrent = findTorrent(stream.infoHash)
+    if (!torrent) return null
+    const files = torrentFilesFor(torrent)
+      .filter((file) => file.canStream)
+      .sort((a, b) => FILE_NAME_COLLATOR.compare(a.name, b.name))
+    const index = files.findIndex((file) => file.index === stream.fileIndex)
+    if (index < 0) return null
+    return files[index + 1] || null
+  }
+
+  function nextLibraryEpisodeForStream () {
+    const stream = state.activeStream
+    if (!stream) return null
+    if (stream.local && stream.entryId) return nextLibraryEpisode(stream.entryId)
+    const torrent = findTorrent(stream.infoHash)
+    const entity = torrent?.entity
+    if (!entity || entity.type !== 'series') return null
+    const current = parseEpisodeFromName(stream.fileName)
+    if (!current) return null
+    const candidates = (state.snapshot?.library || [])
+      .filter((entry) => entry.entityId === entity.id && entry.canPlay && entry.url)
+      .map((entry) => ({ entry, episode: parseEntryEpisode(entry) }))
+      .filter((item) => item.episode && (item.episode.season > current.season || (item.episode.season === current.season && item.episode.episode > current.episode)))
+      .sort((a, b) => a.episode.season - b.episode.season || a.episode.episode - b.episode.episode)
+    return candidates[0]?.entry || null
+  }
+
+  function libraryNextUp (entry) {
+    const meta = [episodeTag(entry), formatBytes(entry.size)].filter(Boolean).join(' · ')
+    return { kind: 'library', id: entry.id, title: entry.title || entry.fileName, meta }
+  }
+
+  function nextUpDescriptor (key) {
+    if (key === 'local') {
+      const entry = state.localPlayback?.id ? nextLibraryEpisode(state.localPlayback.id) : null
+      return entry ? libraryNextUp(entry) : null
+    }
+    const stream = state.activeStream
+    if (!stream) return null
+    if (stream.local && stream.entryId) {
+      const entry = nextLibraryEpisode(stream.entryId)
+      return entry ? libraryNextUp(entry) : null
+    }
+    const file = nextStreamFile()
+    if (file) {
+      return {
+        kind: 'torrent',
+        infoHash: stream.infoHash,
+        fileIndex: file.index,
+        title: file.name,
+        meta: formatBytes(file.length)
+      }
+    }
+    const entry = nextLibraryEpisodeForStream()
+    return entry ? libraryNextUp(entry) : null
+  }
+
+  function nextUpOverlay (key) {
+    return key === 'stream' ? els.streamNextUp : els.localNextUp
+  }
+
+  function clearNextUp (key) {
+    const next = state.nextUp[key]
+    if (!next) return
+    if (next.timer) clearInterval(next.timer)
+    next.timer = null
+    next.target = null
+    next.remaining = 0
+    const overlay = nextUpOverlay(key)
+    if (overlay) {
+      overlay.classList.add('hidden')
+      overlay.innerHTML = ''
+    }
+  }
+
+  function renderNextUpOverlay (key) {
+    const next = state.nextUp[key]
+    const overlay = nextUpOverlay(key)
+    if (!overlay) return
+    if (!next.target) {
+      overlay.classList.add('hidden')
+      overlay.innerHTML = ''
+      return
+    }
+    const target = next.target
+    overlay.classList.remove('hidden')
+    overlay.innerHTML = `
+      <div class="next-up-card">
+        <span class="eyebrow">Up next</span>
+        <strong class="next-up-title">${esc(target.title)}</strong>
+        <span class="next-up-meta">${esc(target.meta || '')}</span>
+        <span class="next-up-countdown" data-next-countdown>Playing in ${next.remaining}s…</span>
+        <div class="next-up-actions">
+          <button class="btn btn-primary btn-sm" type="button" data-action="play-next" data-key="${key}">${icon('play')}Play next</button>
+          <button class="btn btn-quiet btn-sm" type="button" data-action="cancel-next" data-key="${key}">Cancel</button>
+        </div>
+      </div>`
+  }
+
+  function updateNextUpCountdown (key) {
+    const next = state.nextUp[key]
+    const overlay = nextUpOverlay(key)
+    const node = overlay?.querySelector('[data-next-countdown]')
+    if (node) node.textContent = next.remaining > 0 ? `Playing in ${next.remaining}s…` : 'Starting next episode…'
+  }
+
+  function scheduleNextUp (key, target) {
+    clearNextUp(key)
+    if (!target) return
+    const next = state.nextUp[key]
+    next.target = target
+    next.remaining = NEXT_UP_DELAY_SECONDS
+    renderNextUpOverlay(key)
+    next.timer = setInterval(() => {
+      const current = state.nextUp[key]
+      if (!current.target) return
+      current.remaining -= 1
+      if (current.remaining <= 0) {
+        if (current.timer) clearInterval(current.timer)
+        current.timer = null
+        playNextUp(key)
+        return
+      }
+      updateNextUpCountdown(key)
+    }, 1000)
+  }
+
+  function playNextUp (key) {
+    const target = state.nextUp[key]?.target
+    clearNextUp(key)
+    if (!target) return
+    if (target.kind === 'library') {
+      playLocal(target.id)
+    } else if (target.kind === 'torrent') {
+      startStream(target.infoHash, target.fileIndex).catch((error) => {
+        showToast(error?.message || 'Could not play the next episode.', 'error')
+      })
+    }
+  }
+
+  function handleEnded (key) {
+    const target = nextUpDescriptor(key)
+    if (!target) return
+    scheduleNextUp(key, target)
   }
 
   // ------------------------------------------------------------- backend calls
@@ -446,11 +803,13 @@
     if (document.body.classList.contains('is-player-fullscreen')) setFullscreen(false)
 
     if (previous === 'player' && next !== 'player') {
-      pauseVideo(els.streamVideo)
+      savePlaybackProgress('stream', { force: true })
+      clearNextUp('stream')
+      if (document.pictureInPictureElement !== els.streamVideo) pauseVideo(els.streamVideo)
       if (state.activeStream && state.streamLoaderMode !== 'error') setStreamLoader('hidden')
     }
     if (previous === 'watch' && next !== 'watch') {
-      closeLocalPlayback({ release: true })
+      if (document.pictureInPictureElement !== els.localVideo) closeLocalPlayback({ release: true })
     }
 
     els.viewPlayer.classList.toggle('hidden', next !== 'player')
@@ -474,20 +833,23 @@
     }
   }
 
-  // Snapshots arrive every 500 ms while a torrent session exists. Rendering
-  // is coalesced while media is playing so DOM rebuilds cannot stutter it.
+  // Snapshots arrive every 1 s while a torrent is busy (4 s when idle).
+  // Rendering is coalesced while media is playing so DOM rebuilds cannot
+  // stutter it.
   const PLAYBACK_RENDER_INTERVAL = 1500
 
   function isPlaybackActive () {
+    const streamPip = document.pictureInPictureElement === els.streamVideo
+    const localPip = document.pictureInPictureElement === els.localVideo
     const streamPlaying = Boolean(
       state.activeStream &&
-      state.view === 'player' &&
+      (state.view === 'player' || streamPip) &&
       !els.streamVideo.paused &&
       !els.streamVideo.ended
     )
     const localPlaying = Boolean(
       state.localPlayback &&
-      state.view === 'watch' &&
+      (state.view === 'watch' || localPip) &&
       !els.localVideo.paused &&
       !els.localVideo.ended
     )
@@ -530,6 +892,9 @@
     const activeHashes = new Set(snapshot.torrents.map((torrent) => torrent.infoHash))
     for (const hash of state.fileOrder.keys()) {
       if (!activeHashes.has(hash)) state.fileOrder.delete(hash)
+    }
+    for (const hash of state.fullTorrentFiles.keys()) {
+      if (!activeHashes.has(hash)) state.fullTorrentFiles.delete(hash)
     }
 
     reconcileStream(snapshot)
@@ -592,6 +957,63 @@
     document.body.classList.toggle('is-player-fullscreen', Boolean(active))
   }
 
+  function pictureInPictureVideo (target) {
+    return target === 'local' ? els.localVideo : els.streamVideo
+  }
+
+  function exitPictureInPicture (video) {
+    if (!video || document.pictureInPictureElement !== video) return
+    if (typeof document.exitPictureInPicture !== 'function') return
+    document.exitPictureInPicture().then(syncPictureInPictureButtons).catch(() => {})
+  }
+
+  function syncPictureInPictureButtons () {
+    const active = document.pictureInPictureElement
+    const streamActive = Boolean(active && active === els.streamVideo)
+    const localActive = Boolean(active && active === els.localVideo)
+    if (els.streamPipButton) {
+      els.streamPipButton.classList.toggle('is-active', streamActive)
+      els.streamPipButton.setAttribute('aria-pressed', streamActive ? 'true' : 'false')
+      const label = streamActive ? 'Exit Picture-in-Picture' : 'Picture-in-Picture'
+      els.streamPipButton.title = label
+      els.streamPipButton.setAttribute('aria-label', label)
+    }
+    if (els.localPipButton) {
+      els.localPipButton.classList.toggle('is-active', localActive)
+      els.localPipButton.setAttribute('aria-pressed', localActive ? 'true' : 'false')
+      const label = localActive ? 'Exit Picture-in-Picture' : 'Picture-in-Picture'
+      els.localPipButton.title = label
+      els.localPipButton.setAttribute('aria-label', label)
+      if (els.localPipLabel) els.localPipLabel.textContent = localActive ? 'Exit picture in picture' : 'Picture in picture'
+    }
+  }
+
+  async function togglePictureInPicture (target) {
+    const video = pictureInPictureVideo(target)
+    if (!video) return
+    if (!document.pictureInPictureEnabled || typeof video.requestPictureInPicture !== 'function') {
+      showToast('Picture-in-Picture is not available.', 'error')
+      return
+    }
+    try {
+      if (document.pictureInPictureElement === video) {
+        await document.exitPictureInPicture()
+        return
+      }
+      if (!video.currentSrc && !video.srcObject) {
+        showToast('Start playing a video first.', 'error')
+        return
+      }
+      if (document.pictureInPictureElement) await document.exitPictureInPicture()
+      await video.requestPictureInPicture()
+    } catch (error) {
+      const message = error?.name === 'NotAllowedError'
+        ? 'Picture-in-Picture was blocked.'
+        : 'Picture-in-Picture is not available for this video.'
+      showToast(message, 'error')
+    }
+  }
+
   function updateRemaining (video, label, duration = video.duration) {
     if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(video.currentTime)) {
       label.textContent = 'Time remaining unavailable'
@@ -613,18 +1035,27 @@
     const video = els.streamVideo
     const transition = state.streamSwitch
     state.streamSwitch = null
+    exitPictureInPicture(video)
 
+    resetProgressTracking('stream')
+    clearNextUp('stream')
     mseStop()
     pauseVideo(video)
     video.removeAttribute('src')
     video.load()
+    applyPlaybackRate(video)
 
     if (stream.local) {
       setStreamLoader('loading', 'Opening saved video…', 'Loading from your Library.')
     } else if (stream.videoTranscode) {
       setStreamLoader('loading', 'Preparing video…', 'Converting the video for the built-in player. This can take longer on slower computers.')
     } else if (stream.transcode) {
-      setStreamLoader('loading', 'Preparing audio…', `Converting ${String(stream.audioCodec || 'unsupported').toUpperCase()} audio to AAC for the built-in player.`)
+      const audioCodec = String(stream.audioCodec || '').toLowerCase()
+      if (DIRECT_AUDIO_CODECS.has(audioCodec)) {
+        setStreamLoader('loading', 'Preparing playback…', 'Repackaging the video for the built-in player.')
+      } else {
+        setStreamLoader('loading', 'Preparing audio…', `Converting ${String(stream.audioCodec || 'unsupported').toUpperCase()} audio to AAC for the built-in player.`)
+      }
     } else {
       setStreamLoader('loading', 'Waiting for video data…', 'Playback starts when enough data arrives from peers.')
     }
@@ -639,6 +1070,7 @@
 
     video.src = stream.url
     video.load()
+    applyPlaybackRate(video)
 
     if (transition?.startTime > 0.5) {
       const applyTime = () => {
@@ -694,7 +1126,9 @@
         }
         const video = els.streamVideo
         const autoplay = !video.paused
-        const startTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
+        const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
+        const saved = resumeTimeFor(current.playback?.position, current.playback?.duration || current.duration)
+        const startTime = currentTime > 0.5 ? currentTime : saved
         state.activeStream = { ...current, ...result }
         state.streamSwitch = { autoplay, startTime }
         state.loadedStreamKey = `${state.activeStream.infoHash}:${state.activeStream.fileIndex}:${state.activeStream.url}`
@@ -754,21 +1188,37 @@
     mse.objectUrl = URL.createObjectURL(mediaSource)
     video.src = mse.objectUrl
     video.load()
+    applyPlaybackRate(video)
 
     mediaSource.addEventListener('sourceopen', () => {
       if (generation !== mse.generation || !mse.active) return
       mseFetch(generation, startTime).catch((error) => {
         if (generation !== mse.generation || !mse.active) return
         console.error('[streami] MSE playback failed, falling back', error)
-        mseFallback(stream, autoplay, video)
+        mseFallback(stream, autoplay, video, startTime)
       })
     }, { once: true })
   }
 
-  function mseFallback (stream, autoplay, video) {
+  function mseFallback (stream, autoplay, video, startTime = 0) {
     mseStop()
     video.src = stream.url
     video.load()
+    applyPlaybackRate(video)
+    if (startTime > 0.5) {
+      const applyTime = () => {
+        try {
+          const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null
+          const max = duration ? Math.max(0, duration - 0.25) : startTime
+          video.currentTime = Math.min(startTime, max)
+        } catch {}
+      }
+      video.addEventListener('loadedmetadata', applyTime, { once: true })
+      if (video.readyState >= 1) {
+        video.removeEventListener('loadedmetadata', applyTime)
+        applyTime()
+      }
+    }
     if (autoplay) {
       const playPromise = video.play()
       if (playPromise?.catch) playPromise.catch(() => {})
@@ -1026,9 +1476,22 @@
     const subParts = [ext, formatBytes(stream.size)]
     if (stream.local) subParts.push('Saved in Library')
     else if (torrent?.download?.status === 'paused') subParts.push('Download paused')
-    else if (stream.transcode) subParts.push(`${String(stream.audioCodec || 'Audio').toUpperCase()} → AAC · seeking limited`)
-    else subParts.push('Streaming from torrent')
+    else if (stream.transcode) {
+      const conversions = []
+      if (stream.videoTranscode) conversions.push(`${String(stream.videoCodec || 'Video').toUpperCase()} → H.264`)
+      const audioCodec = String(stream.audioCodec || '').toLowerCase()
+      if (!DIRECT_AUDIO_CODECS.has(audioCodec)) conversions.push(`${String(audioCodec || 'Audio').toUpperCase()} → AAC`)
+      else if (!stream.videoTranscode) conversions.push('Converting to MP4')
+      if (!stream.duration) conversions.push('seeking limited')
+      subParts.push(conversions.join(' · '))
+    } else subParts.push('Streaming from torrent')
     els.streamSub.textContent = subParts.join(' · ')
+
+    const next = nextUpDescriptor('stream')
+    if (els.streamNextButton) {
+      els.streamNextButton.classList.toggle('hidden', !next)
+      els.streamNextButton.title = next ? `Play ${next.title}` : ''
+    }
 
     const stats = []
     if (torrent) {
@@ -1044,7 +1507,7 @@
 
     const download = torrent?.download
     if (download && download.fileIndices.includes(stream.fileIndex)) {
-      const file = torrent.files.find((item) => item.index === stream.fileIndex)
+      const file = torrentFilesFor(torrent).find((item) => item.index === stream.fileIndex)
       const progress = Math.round(clamp01(file ? file.progress : 0) * 100)
       const done = Boolean(file?.done)
       if (download.status === 'error') {
@@ -1063,6 +1526,7 @@
   }
 
   async function startStream (infoHash, fileIndex) {
+    clearNextUp('stream')
     const generation = ++state.streamGeneration
     const pending = { infoHash, fileIndex }
     state.pendingStream = pending
@@ -1088,9 +1552,12 @@
         return
       }
 
+      if (state.activeStream) savePlaybackProgress('stream', { force: true })
+      const resume = resumeTimeFor(stream.playback?.position, stream.playback?.duration || stream.duration)
       state.activeStream = { ...stream, local: false }
       state.loadedStreamKey = null
-      state.streamSwitch = { autoplay: true, startTime: 0 }
+      state.streamSwitch = { autoplay: true, startTime: resume }
+      if (resume > 0) showToast(`Resuming from ${formatDuration(resume)}`)
       const torrent = findTorrent(stream.infoHash)
       const entity = torrent?.entity || null
       setSubtitleTarget(
@@ -1112,7 +1579,8 @@
   function retryStream () {
     if (!state.activeStream) return
     const currentTime = Number.isFinite(els.streamVideo.currentTime) ? els.streamVideo.currentTime : 0
-    state.streamSwitch = { autoplay: true, startTime: currentTime > 0.5 ? currentTime : 0 }
+    const saved = resumeTimeFor(state.activeStream.playback?.position, state.activeStream.playback?.duration || state.activeStream.duration)
+    state.streamSwitch = { autoplay: true, startTime: currentTime > 0.5 ? currentTime : saved }
     state.loadedStreamKey = null
     loadStreamSource(state.activeStream)
     state.loadedStreamKey = `${state.activeStream.infoHash}:${state.activeStream.fileIndex}:${state.activeStream.url}`
@@ -1123,6 +1591,8 @@
     // Stop everything the player page started: media elements, the MSE fetch
     // (which closes the transcode response and kills ffmpeg), timers, subtitle
     // tracks and pending selections.
+    if (state.activeStream) savePlaybackProgress('stream', { force: true })
+    exitPictureInPicture(els.streamVideo)
     pauseVideo(els.streamVideo)
     mseStop()
     clearTimeout(mseUpgradeTimer)
@@ -1131,6 +1601,8 @@
     els.streamVideo.load()
     state.activeStream = null
     state.pendingStream = null
+    resetProgressTracking('stream')
+    clearNextUp('stream')
     state.playerFilesKey = null
     state.streamGeneration += 1
     state.loadedStreamKey = null
@@ -1138,6 +1610,7 @@
     els.playerFiles.innerHTML = ''
     els.streamAudioGroup.classList.add('hidden')
     els.streamAudioSelect.innerHTML = ''
+    state.audioTracksKey = null
     resetSubtitles('stream')
     setStreamLoader('hidden')
     els.playbackZone.classList.add('hidden')
@@ -1173,9 +1646,10 @@
     }
 
     const torrent = snapshot.torrents.find((item) => item.infoHash === stream.infoHash)
-    const file = torrent?.files?.find((item) => item.index === stream.fileIndex)
+    const file = torrent ? torrentFilesFor(torrent).find((item) => item.index === stream.fileIndex) : null
+    const filesPending = Boolean(torrent?.filesTruncated && !state.fullTorrentFiles.has(torrent.infoHash))
 
-    if (torrent && torrent.status !== 'error' && file) return
+    if (torrent && torrent.status !== 'error' && (file || filesPending)) return
 
     // The download finished, so the active torrent became a Library item.
     const entry = snapshot.library.find((item) => item.infoHash === stream.infoHash && item.fileIndex === stream.fileIndex)
@@ -1223,7 +1697,12 @@
     const torrent = stream && !stream.local
       ? state.snapshot?.torrents?.find((item) => item.infoHash === stream.infoHash)
       : null
-    const files = (torrent?.files || [])
+    if (torrent?.filesTruncated && !state.fullTorrentFiles.has(torrent.infoHash) && !state.pending.has(`files:${torrent.infoHash}`)) {
+      loadTorrentFiles(torrent.infoHash).then(() => {
+        if (state.view === 'player' && state.activeStream?.infoHash === torrent.infoHash) renderPlayerFiles()
+      })
+    }
+    const files = torrentFilesFor(torrent)
       .filter((file) => file.isVideo || file.isAudio)
       .sort((a, b) => FILE_NAME_COLLATOR.compare(a.name, b.name))
 
@@ -1234,7 +1713,7 @@
     }
 
     // This renders on every snapshot tick; skip when nothing visible changed.
-    const key = `${stream.infoHash}:${stream.fileIndex}:${files.map((file) => `${file.index}-${file.done ? 'done' : Math.floor(clamp01(file.progress) * 10)}`).join(',')}`
+    const key = `${stream.infoHash}:${stream.fileIndex}:${files.map((file) => `${file.index}-${file.done ? 'done' : Math.floor(clamp01(file.progress) * 10)}-${Math.floor(resumeTimeFor(file.playback?.position, file.playback?.duration))}`).join(',')}`
     if (key === state.playerFilesKey) return
     state.playerFilesKey = key
 
@@ -1250,12 +1729,14 @@
 
   function renderPlayerFileRow (file, stream, position) {
     const active = file.index === stream.fileIndex
+    const resume = resumeTimeFor(file.playback?.position, file.playback?.duration)
+    const cta = active ? 'Playing' : resume > 0 ? `Resume ${formatDuration(resume)}` : file.done ? 'Play' : `${Math.round(clamp01(file.progress) * 100)}%`
     return `
       <button class="episode-row${active ? ' is-active' : ''}" type="button" data-action="player-file" data-hash="${esc(stream.infoHash)}" data-index="${file.index}">
         <span class="episode-num">${String(position + 1).padStart(2, '0')}</span>
         <span class="episode-name" title="${esc(file.path || file.name)}">${esc(file.name)}</span>
         <span class="episode-date">${esc(formatBytes(file.length))}</span>
-        <span class="episode-cta">${active ? 'Playing' : file.done ? 'Play' : `${Math.round(clamp01(file.progress) * 100)}%`}</span>
+        <span class="episode-cta">${esc(cta)}</span>
       </button>`
   }
 
@@ -1398,11 +1879,15 @@
     const paused = download?.status === 'paused'
     const failed = download?.status === 'error'
     const expanded = state.expanded.has(torrent.infoHash)
+    const files = torrentFilesFor(torrent)
+    const filesByIndex = new Map(files.map((file) => [file.index, file]))
+    const fullLoaded = Boolean(state.fullTorrentFiles.get(torrent.infoHash))
+    const totalFiles = Number.isFinite(torrent.filesTotal) ? torrent.filesTotal : files.length
 
     // Torrent metadata and file indices stay fixed for the session.
     let order = state.fileOrder.get(torrent.infoHash)
     if (!order) {
-      order = [...torrent.files].sort((a, b) =>
+      order = [...files].sort((a, b) =>
         fileDisplayRank(a) - fileDisplayRank(b) || a.index - b.index
       ).map((file) => file.index)
       state.fileOrder.set(torrent.infoHash, order)
@@ -1411,11 +1896,11 @@
       state.activeStream.infoHash === torrent.infoHash ? state.activeStream.fileIndex : null
     const ordered = playingIndex == null ? order : [playingIndex, ...order.filter((index) => index !== playingIndex)]
     const visibleFiles = (expanded ? ordered : ordered.slice(0, FILE_PREVIEW_LIMIT))
-      .map((index) => torrent.files[index]).filter(Boolean)
+      .map((index) => filesByIndex.get(index)).filter(Boolean)
 
-    const videoCount = torrent.files.filter((file) => file.isVideo).length
-    const metaParts = [plural(torrent.files.length, 'file'), formatBytes(torrent.totalLength)]
-    if (videoCount > 0) metaParts.push(plural(videoCount, 'video'))
+    const videoCount = files.filter((file) => file.isVideo).length
+    const metaParts = [plural(totalFiles, 'file'), formatBytes(torrent.totalLength)]
+    if (videoCount > 0 && (!torrent.filesTruncated || fullLoaded)) metaParts.push(plural(videoCount, 'video'))
 
     let statusPill = '<span class="status-pill is-ready"><span class="pill-dot"></span>Ready</span>'
     if (download) {
@@ -1426,13 +1911,15 @@
       else statusPill = '<span class="status-pill is-downloading"><span class="pill-dot"></span>Downloading</span>'
     }
 
-    const missingCount = torrent.files.filter((file) => !selectedSet.has(file.index) && !savedSet.has(file.index)).length
+    const missingCount = fullLoaded || !torrent.filesTruncated
+      ? files.filter((file) => !selectedSet.has(file.index) && !savedSet.has(file.index)).length
+      : Math.max(0, totalFiles - new Set([...selectedSet, ...savedSet]).size)
     const canDownloadAll = missingCount > 0 && !paused && !failed
 
     const rows = visibleFiles.map((file) => renderFileRow(torrent, file, { selectedSet, savedSet, paused, failed })).join('')
-    const hiddenCount = torrent.files.length - visibleFiles.length
+    const hiddenCount = totalFiles - visibleFiles.length
     let moreButton = ''
-    if (torrent.files.length > FILE_PREVIEW_LIMIT) {
+    if (totalFiles > FILE_PREVIEW_LIMIT) {
       const label = expanded ? 'Show fewer files' : `Show ${hiddenCount} more ${hiddenCount === 1 ? 'file' : 'files'}`
       moreButton = `<button class="show-more" type="button" data-action="toggle-files" data-hash="${esc(torrent.infoHash)}">${icon('chevron-down')}${esc(label)}</button>`
     }
@@ -1442,7 +1929,7 @@
       ? `<button class="btn btn-secondary btn-sm" type="button" data-action="download-all" data-hash="${esc(torrent.infoHash)}" ${downloadAllPending ? 'disabled' : ''}>${icon('download')}${downloadAllPending ? 'Starting…' : 'Download all'}</button>`
       : ''
 
-    const fileSection = torrent.files.length > 0
+    const fileSection = files.length > 0
       ? `<div class="file-list">${rows}${moreButton}</div>`
       : ''
 
@@ -1480,6 +1967,8 @@
 
     const meta = [`<span>${esc(formatBytes(file.length))}</span>`]
     if (ext) meta.push(`<span>${esc(ext)}</span>`)
+    const resume = resumeTimeFor(file.playback?.position, file.playback?.duration)
+    if (resume > 0) meta.push(`<span>Resume ${esc(formatDuration(resume))}</span>`)
     if (selected && !file.done) meta.push(`<span>${progress}% downloaded</span>`)
 
     let actions = ''
@@ -1526,6 +2015,18 @@
     return `<button class="btn btn-secondary btn-sm" type="button" data-action="retry-peers" data-hash="${esc(torrent.infoHash)}">${icon('retry')}Retry peers</button>`
   }
 
+  function queueMoveButtons (torrent, status) {
+    if (status !== 'queued') return []
+    const download = torrent.download
+    const position = download.queuePosition || 0
+    const total = download.queueLength || 0
+    const title = download.title || torrent.name
+    return [
+      `<button class="icon-btn" type="button" data-action="move-download" data-hash="${esc(torrent.infoHash)}" data-direction="up" title="Move up in queue" aria-label="Move ${esc(title)} up in queue"${position <= 1 ? ' disabled' : ''}>${icon('chevron-up')}</button>`,
+      `<button class="icon-btn" type="button" data-action="move-download" data-hash="${esc(torrent.infoHash)}" data-direction="down" title="Move down in queue" aria-label="Move ${esc(title)} down in queue"${total <= 1 || position >= total ? ' disabled' : ''}>${icon('chevron-down')}</button>`
+    ]
+  }
+
   function renderDownloadPanel (torrent) {
     const download = torrent.download
     const percent = Math.round(clamp01(download.progress) * 100)
@@ -1559,13 +2060,13 @@
     } else if (status === 'error') {
       stats.push('<span>Stopped</span>')
     } else if (status === 'queued') {
-      stats.push(`<span>${download.queuePosition ? `Queue #${download.queuePosition}` : 'Queued'}</span>`)
+      stats.push(`<span>${download.queuePosition ? `Queue #${download.queuePosition}${download.queueLength ? ` of ${download.queueLength}` : ''}` : 'Queued'}</span>`)
     }
 
     let note
     if (status === 'paused') note = 'Saved data is kept. Resume when you are ready.'
     else if (status === 'error') note = 'The torrent stopped. Retry, or remove it and add the torrent again.'
-    else if (status === 'queued') note = 'Starts automatically when an active download finishes.'
+    else if (status === 'queued') note = 'Starts automatically when a slot frees. Use the arrows to change its place.'
     else if (!torrent.peers && torrent.peerRetryAt) note = 'Waiting for connected peers. You can retry discovery after the cooldown.'
     else note = 'Keep Streami open until this finishes. You can keep streaming meanwhile.'
 
@@ -1576,11 +2077,12 @@
     const buttons = []
     if (status === 'paused') {
       buttons.push(`<button class="btn btn-primary btn-sm" type="button" data-action="resume-download" data-hash="${esc(torrent.infoHash)}">${icon('play')}Resume</button>`)
-    } else if (status === 'downloading') {
+    } else if (status === 'downloading' || status === 'queued') {
       buttons.push(`<button class="btn btn-secondary btn-sm" type="button" data-action="pause-download" data-hash="${esc(torrent.infoHash)}">${icon('pause')}Pause</button>`)
     } else if (status === 'error') {
       buttons.push(`<button class="btn btn-primary btn-sm" type="button" data-action="retry-download" data-hash="${esc(torrent.infoHash)}">${icon('retry')}Retry</button>`)
     }
+    buttons.push(...queueMoveButtons(torrent, status))
     buttons.push(peerRetryButton(torrent))
     buttons.push(`<button class="btn btn-quiet btn-sm btn-cancel" type="button" data-action="remove-torrent" data-hash="${esc(torrent.infoHash)}">${status === 'error' ? 'Remove' : 'Cancel'}</button>`)
 
@@ -1603,12 +2105,95 @@
 
   // ------------------------------------------------------------ library view
 
+  function isSeriesEntry (entry) {
+    return entry.entityType === 'series' || Boolean(parseEntryEpisode(entry))
+  }
+
+  function filterLibraryEntries (library) {
+    const tokens = state.libraryView.query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    const filter = state.libraryView.filter
+    return library.filter((entry) => {
+      const series = isSeriesEntry(entry)
+      if (filter === 'series' && !series) return false
+      if (filter === 'movie' && series) return false
+      if (tokens.length) {
+        const haystack = `${entry.title || ''} ${entry.entityTitle || ''} ${entry.fileName || ''}`.toLowerCase()
+        if (!tokens.every((token) => haystack.includes(token))) return false
+      }
+      return true
+    })
+  }
+
+  function libraryGroupSize (group) {
+    return group.entries.reduce((sum, entry) => sum + (entry.size || 0), 0)
+  }
+
+  function sortLibraryGroups (groups, sort) {
+    if (sort === 'title') return [...groups].sort((a, b) => FILE_NAME_COLLATOR.compare(a.title || '', b.title || ''))
+    if (sort === 'size') return [...groups].sort((a, b) => libraryGroupSize(b) - libraryGroupSize(a))
+    return [...groups].sort((a, b) => new Date(b.addedAt).getTime() - new Date(a.addedAt).getTime())
+  }
+
+  function syncLibraryToolbar () {
+    if (els.librarySearch && els.librarySearch.value !== state.libraryView.query) {
+      els.librarySearch.value = state.libraryView.query
+    }
+    if (els.librarySort && els.librarySort.value !== state.libraryView.sort) {
+      els.librarySort.value = state.libraryView.sort
+    }
+    for (const tab of els.libraryFilter?.querySelectorAll('[data-filter]') || []) {
+      const active = tab.dataset.filter === state.libraryView.filter
+      tab.classList.toggle('is-active', active)
+      tab.setAttribute('aria-pressed', active ? 'true' : 'false')
+    }
+  }
+
+  function libraryRenderKey (snapshot, downloads) {
+    return JSON.stringify({
+      view: state.libraryView,
+      expanded: [...state.expandedSeries],
+      library: snapshot.library.map((entry) => [
+        entry.id, entry.infoHash, entry.fileIndex, entry.title, entry.entityTitle,
+        entry.fileName, entry.size, entry.mediaType, entry.entityType, entry.entityId,
+        entry.season, entry.episode, entry.addedAt, entry.progress, entry.duration,
+        entry.lastPlayedAt, entry.posterUrl, entry.url, entry.canPlay, entry.exists
+      ]),
+      downloads: downloads.map((torrent) => [
+        torrent.infoHash, torrent.name, torrent.status, torrent.error, torrent.ready,
+        torrent.peers, torrent.peerRetryAt,
+        torrent.download.status, torrent.download.title, torrent.download.progress,
+        torrent.download.downloadedBytes, torrent.download.totalLength,
+        torrent.download.speed, torrent.download.etaMs, torrent.download.queuePosition,
+        torrent.download.queueLength, torrent.download.fileCount
+      ])
+    })
+  }
+
   function renderLibrary () {
     const snapshot = state.snapshot
     const downloads = snapshot.torrents.filter((torrent) => torrent.download)
     const library = snapshot.library
+    const key = libraryRenderKey(snapshot, downloads)
+    if (key === state.libraryRenderKey) return
+    state.libraryRenderKey = key
+    const filteredLibrary = filterLibraryEntries(library)
+
+    if (els.libraryToolbar) els.libraryToolbar.classList.toggle('hidden', library.length === 0)
+    syncLibraryToolbar()
 
     let html = ''
+
+    const continueItems = continueWatchingEntries(filteredLibrary)
+    if (continueItems.length > 0) {
+      html += `
+        <section class="library-section continue-section">
+          <div class="section-head">
+            <h2>Continue watching</h2>
+            <span class="section-meta">${esc(plural(continueItems.length, 'video'))}</span>
+          </div>
+          <div class="continue-row">${continueItems.map(renderContinueCard).join('')}</div>
+        </section>`
+    }
 
     if (downloads.length > 0) {
       html += `
@@ -1622,16 +2207,26 @@
     }
 
     if (library.length > 0) {
-      const groups = groupLibrary(library)
-      const totalSize = library.reduce((sum, entry) => sum + (entry.size || 0), 0)
-      html += `
-        <section class="library-section">
-          <div class="section-head">
-            <h2>Saved</h2>
-            <span class="section-meta">${esc(plural(groups.length, 'title'))} · ${esc(plural(library.length, 'file'))} · ${esc(formatBytes(totalSize))}</span>
-          </div>
-          <div class="library-grid">${groups.map(renderLibraryGroup).join('')}</div>
-        </section>`
+      const groups = sortLibraryGroups(groupLibrary(filteredLibrary), state.libraryView.sort)
+      if (groups.length > 0) {
+        const totalSize = filteredLibrary.reduce((sum, entry) => sum + (entry.size || 0), 0)
+        html += `
+          <section class="library-section">
+            <div class="section-head">
+              <h2>Saved</h2>
+              <span class="section-meta">${esc(plural(groups.length, 'title'))} · ${esc(plural(filteredLibrary.length, 'file'))} · ${esc(formatBytes(totalSize))}</span>
+            </div>
+            <div class="library-grid">${groups.map(renderLibraryGroup).join('')}</div>
+          </section>`
+      } else {
+        html += `
+          <div class="library-empty is-compact">
+            <span class="empty-art">${icon('search')}</span>
+            <h2>No matches</h2>
+            <p>Try a different search or clear the filters.</p>
+            <button class="btn btn-secondary" type="button" data-action="library-clear-filters">Clear filters</button>
+          </div>`
+      }
     } else if (downloads.length > 0) {
       html += `
         <div class="library-empty is-compact">
@@ -1650,6 +2245,36 @@
     }
 
     updateListHtml(els.libraryBody, html)
+  }
+
+  function renderContinueCard ({ entry, resume }) {
+    const tag = episodeTag(entry)
+    const duration = Number.isFinite(entry.duration) && entry.duration > 0 ? entry.duration : 0
+    const percent = duration > 0 ? Math.round(clamp01(resume / duration) * 100) : 0
+    const remaining = duration > 0 ? `${formatDuration(Math.max(0, duration - resume))} left` : 'In progress'
+    const title = entry.title || entry.fileName
+    const poster = entry.posterUrl
+      ? `<img class="continue-poster" data-poster src="${esc(entry.posterUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+      : icon(entry.mediaType === 'video' ? 'film' : 'file', 'continue-icon')
+    const progressBar = duration > 0
+      ? `<span class="continue-progress" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><span style="width: ${percent}%"></span></span>`
+      : ''
+    return `
+      <article class="continue-card" style="--hue: ${hueOf(`${entry.infoHash}:${entry.fileIndex}`)}">
+        <button class="continue-cover" type="button" data-action="play-local" data-id="${esc(entry.id)}" aria-label="Resume ${esc(title)}">
+          ${poster}
+          <span class="continue-play">${icon('play')}</span>
+          ${progressBar}
+        </button>
+        <div class="continue-info">
+          <div class="continue-title" title="${esc(entry.fileName)}">${esc(title)}</div>
+          <div class="continue-meta">${tag ? `<span class="continue-tag">${esc(tag)}</span>` : ''}<span>${esc(remaining)}</span></div>
+          <div class="continue-actions">
+            <button class="btn btn-primary btn-sm" type="button" data-action="play-local" data-id="${esc(entry.id)}">${icon('play')}Resume</button>
+            <button class="btn btn-quiet btn-sm" type="button" data-action="play-local" data-id="${esc(entry.id)}" data-restart="1">Start over</button>
+          </div>
+        </div>
+      </article>`
   }
 
   function renderLibraryDownloadCard (torrent) {
@@ -1689,7 +2314,7 @@
       if (download.etaMs != null) bits.push(`${formatEta(download.etaMs)} left`)
       statsText = bits.join(' · ')
     } else if (status === 'queued') {
-      statsText = `Waiting for a free slot${download.queuePosition ? ` · #${download.queuePosition}` : ''}`
+      statsText = `Waiting for a free slot${download.queuePosition ? ` · #${download.queuePosition}${download.queueLength ? ` of ${download.queueLength}` : ''}` : ''}`
     } else if (status === 'paused') {
       statsText = `${formatBytes(download.downloadedBytes)} of ${formatBytes(download.totalLength)} · Paused`
     } else if (status === 'error') {
@@ -1703,11 +2328,12 @@
     const buttons = []
     if (torrent.ready && status === 'paused') {
       buttons.push(`<button class="btn btn-primary btn-sm" type="button" data-action="resume-download" data-hash="${esc(torrent.infoHash)}">${icon('play')}Resume</button>`)
-    } else if (torrent.ready && status === 'downloading') {
+    } else if (torrent.ready && (status === 'downloading' || status === 'queued')) {
       buttons.push(`<button class="btn btn-secondary btn-sm" type="button" data-action="pause-download" data-hash="${esc(torrent.infoHash)}">${icon('pause')}Pause</button>`)
     } else if (torrent.ready && status === 'error') {
       buttons.push(`<button class="btn btn-primary btn-sm" type="button" data-action="retry-download" data-hash="${esc(torrent.infoHash)}">${icon('retry')}Retry</button>`)
     }
+    buttons.push(...queueMoveButtons(torrent, status))
     buttons.push(peerRetryButton(torrent))
     buttons.push(`<button class="btn btn-secondary btn-sm" type="button" data-action="goto-torrent" data-hash="${esc(torrent.infoHash)}">View</button>`)
     buttons.push(`<button class="icon-btn danger-hover" type="button" data-action="remove-torrent" data-hash="${esc(torrent.infoHash)}" title="Cancel download" aria-label="Cancel download">${icon('trash')}</button>`)
@@ -1716,7 +2342,7 @@
     if (download.totalLength > 0) metaParts.push(`${formatBytes(download.totalLength)} total`)
 
     return `
-      <article class="dl-card">
+      <article class="dl-card" data-hash="${esc(torrent.infoHash)}">
         <div class="dl-card-art" style="--hue: ${hueOf(torrent.infoHash)}">${icon('film')}</div>
         <div class="dl-card-body">
           <div class="dl-card-top">
@@ -1834,6 +2460,7 @@
           ${playable
             ? `<button class="btn btn-quiet btn-sm" type="button" data-action="play-local" data-id="${esc(entry.id)}">${icon('play')}Play</button>`
             : '<span class="saved-state">No playable format</span>'}
+          <button class="icon-btn" type="button" data-action="show-in-folder" data-id="${esc(entry.id)}" title="Show in folder" aria-label="Show ${esc(entry.title)} in folder">${icon('folder')}</button>
           <button class="icon-btn danger-hover" type="button" data-action="ask-delete-library" data-id="${esc(entry.id)}" title="Delete episode" aria-label="Delete ${esc(entry.title)}">${icon('trash')}</button>
         </div>
       </div>`
@@ -1857,13 +2484,16 @@
           <div class="library-title" title="${esc(entry.fileName)}">${esc(entry.title)}</div>
           <div class="library-meta"><span>${esc(formatBytes(entry.size))}</span><span>${esc(formatDate(entry.addedAt))}</span></div>
         </div>
-        <button class="icon-btn library-del" type="button" data-action="ask-delete-library" data-id="${esc(entry.id)}" title="Delete from Library" aria-label="Delete ${esc(entry.title)}">${icon('trash')}</button>
+        <div class="library-actions">
+          <button class="icon-btn" type="button" data-action="show-in-folder" data-id="${esc(entry.id)}" title="Show in folder" aria-label="Show ${esc(entry.title)} in folder">${icon('folder')}</button>
+          <button class="icon-btn library-del" type="button" data-action="ask-delete-library" data-id="${esc(entry.id)}" title="Delete from Library" aria-label="Delete ${esc(entry.title)}">${icon('trash')}</button>
+        </div>
       </article>`
   }
 
   // ------------------------------------------------------------- local watch
 
-  function playLocal (id) {
+  function playLocal (id, { restart = false } = {}) {
     const entry = findEntry(id)
     if (!entry) {
       showToast('This video is no longer in your Library.', 'error')
@@ -1873,11 +2503,37 @@
       showToast('This file cannot play in the built-in player. The file may use an unsupported format.', 'error')
       return
     }
-    state.localPlayback = { id: entry.id }
+    clearNextUp('local')
+    if (state.localPlayback && state.localPlayback.id !== entry.id) {
+      savePlaybackProgress('local', { force: true })
+    }
+    if (state.localPlayback?.id === entry.id && state.loadedLocalId === entry.id) {
+      if (restart) restartLocalPlayback()
+      setView('watch')
+      return
+    }
+    state.localPlayback = { id: entry.id, restart, audios: [], audioIndex: 0 }
     setView('watch')
   }
 
+  function restartLocalPlayback () {
+    clearNextUp('local')
+    if (!state.localPlayback?.id) return
+    const entry = findEntry(state.localPlayback.id)
+    if (!entry) return
+    if (state.loadedLocalId === entry.id) {
+      clearPlaybackProgress('local')
+      try { els.localVideo.currentTime = 0 } catch {}
+      const playPromise = els.localVideo.play()
+      if (playPromise?.catch) playPromise.catch(() => {})
+      return
+    }
+    playLocal(entry.id, { restart: true })
+  }
+
   function closeLocalPlayback ({ release = false } = {}) {
+    if (state.localPlayback) savePlaybackProgress('local', { force: true })
+    exitPictureInPicture(els.localVideo)
     pauseVideo(els.localVideo)
     if (release) {
       if (state.mse.video === els.localVideo) mseStop()
@@ -1886,7 +2542,12 @@
       els.localVideo.load()
       state.loadedLocalId = null
       state.localPlayback = null
+      resetProgressTracking('local')
+      clearNextUp('local')
       resetSubtitles('local')
+      els.localAudioGroup.classList.add('hidden')
+      els.localAudioSelect.innerHTML = ''
+      state.localAudioTracksKey = null
       setLocalLoader('hidden')
     }
   }
@@ -1906,31 +2567,64 @@
     els.localLoaderSub.textContent = sub || ''
   }
 
+  function localMediaUrl (entry, audioIndex = 0) {
+    if (!entry?.url) return ''
+    if (!audioIndex) return entry.url
+    try {
+      const url = new URL(entry.url)
+      url.searchParams.set('audio', String(audioIndex))
+      return url.toString()
+    } catch {
+      return entry.url
+    }
+  }
+
+  function startLocalMedia (entry, playback, info, { startTime = 0, autoplay = true } = {}) {
+    const video = els.localVideo
+    const mediaUrl = localMediaUrl(entry, playback.audioIndex || 0)
+    if (info?.transcode && playback.duration && typeof window.MediaSource === 'function') {
+      mseStart({ url: mediaUrl, duration: playback.duration }, { video, startTime, autoplay })
+    } else {
+      mseFallback({ url: mediaUrl }, autoplay, video, startTime)
+    }
+  }
+
   function loadLocalVideo (entry) {
     state.loadedLocalId = entry.id
     const video = els.localVideo
+    exitPictureInPicture(video)
     if (state.mse.active && state.mse.video !== video) {
       mseStop()
       state.loadedStreamKey = null
     }
+    resetProgressTracking('local')
+    clearNextUp('local')
     pauseVideo(video)
     video.removeAttribute('src')
     video.load()
+    applyPlaybackRate(video)
     setLocalLoader('loading', 'Opening video…', 'Loading from your disk.')
     setSubtitleTarget('local', { kind: 'library', id: entry.id }, entry.fileName, entry.entityId ? { imdbId: entry.entityId, imdbType: entry.entityType } : {})
     const playback = state.localPlayback
     const start = (info) => {
       if (state.localPlayback !== playback) return
-      playback.duration = info?.duration || null
+      playback.duration = info?.duration || entry.duration || null
+      playback.audios = Array.isArray(info?.audios) ? info.audios : []
+      playback.audioIndex = Number.isInteger(info?.audioIndex) ? info.audioIndex : 0
+      const restart = Boolean(playback.restart)
+      playback.restart = false
+      const savedPosition = restart ? 0 : (Number.isFinite(info?.progress) ? info.progress : entry.progress)
+      const resume = resumeTimeFor(savedPosition, playback.duration)
+      if (restart) {
+        invoke('setPlaybackProgress', { kind: 'library', id: entry.id }, 0, playback.duration || 0).catch(() => {})
+      }
+      if (resume > 0) showToast(`Resuming from ${formatDuration(resume)}`)
       if (playback.duration) {
         updateRemaining(video, els.localRemaining, playback.duration)
         updateWatchMeta(entry)
       }
-      if (info?.transcode && playback.duration && typeof window.MediaSource === 'function') {
-        mseStart({ url: entry.url, duration: playback.duration }, { video })
-      } else {
-        mseFallback({ url: entry.url }, true, video)
-      }
+      renderLocalAudioTracks()
+      startLocalMedia(entry, playback, info, { startTime: resume, autoplay: true })
     }
     invoke('getLibraryMediaInfo', entry.id).then(start).catch(() => start(null))
   }
@@ -1967,6 +2661,12 @@
     els.watchTitle.textContent = entry.title
     els.watchTitle.title = entry.fileName
     updateWatchMeta(entry)
+    renderLocalAudioTracks()
+    const next = nextUpDescriptor('local')
+    if (els.watchNextButton) {
+      els.watchNextButton.classList.toggle('hidden', !next)
+      els.watchNextButton.title = next ? `Play ${next.title}` : ''
+    }
   }
 
   function reconcileLocal (snapshot) {
@@ -2052,11 +2752,14 @@
     const entry = state.subtitles[key]
     entry.target = target
     entry.loading = true
+    refreshSubtitleControls()
     renderSubtitleBar(key)
+    let localMatch = null
     try {
       const tracks = await invoke('listSubtitles', target)
       if (entry.target !== target) return
       entry.tracks = Array.isArray(tracks) ? tracks : []
+      localMatch = localSubtitleMatch(entry)
     } catch (error) {
       if (entry.target !== target) return
       entry.error = error.message
@@ -2064,9 +2767,15 @@
       if (entry.target === target) {
         entry.loading = false
         renderSubtitleBar(key)
-        maybeAutoSelectSubtitle(key)
+        if (localMatch) {
+          entry.autoTried = true
+          changeSubtitle(key, localMatch.id, { auto: true })
+        } else {
+          maybeAutoSelectSubtitle(key)
+        }
       }
     }
+    if (entry.target !== target || localMatch) return
     searchOnlineSubtitles(key, hint, onlineHints)
   }
 
@@ -2083,6 +2792,54 @@
     if (Number.isFinite(saved) && saved >= 0 && saved <= 1) {
       try { video.volume = saved } catch {}
     }
+  }
+
+  function normalizePlaybackRate (value) {
+    if (value === null || value === undefined || value === '') return DEFAULT_PLAYBACK_RATE
+    const rate = Number(value)
+    if (!Number.isFinite(rate)) return DEFAULT_PLAYBACK_RATE
+    return PLAYBACK_SPEEDS.reduce((best, candidate) =>
+      Math.abs(candidate - rate) < Math.abs(best - rate) ? candidate : best, DEFAULT_PLAYBACK_RATE)
+  }
+
+  function playbackRate () {
+    return normalizePlaybackRate(localSetting(PLAYBACK_RATE_KEY))
+  }
+
+  function formatPlaybackRate (rate) {
+    return `${normalizePlaybackRate(rate)}x`
+  }
+
+  function applyPlaybackRate (video, rate = playbackRate()) {
+    if (!video) return
+    const next = normalizePlaybackRate(rate)
+    try {
+      video.defaultPlaybackRate = next
+      video.playbackRate = next
+    } catch {}
+  }
+
+  function syncPlaybackRateControls (rate = playbackRate()) {
+    const value = String(normalizePlaybackRate(rate))
+    for (const select of [els.streamSpeedSelect, els.localSpeedSelect]) {
+      if (select && select.value !== value) select.value = value
+    }
+  }
+
+  function setPlaybackRate (rate, { persist = true, notify = true } = {}) {
+    const next = normalizePlaybackRate(rate)
+    if (persist) setLocalSetting(PLAYBACK_RATE_KEY, String(next))
+    applyPlaybackRate(els.streamVideo, next)
+    applyPlaybackRate(els.localVideo, next)
+    syncPlaybackRateControls(next)
+    if (notify) showToast(`Speed: ${formatPlaybackRate(next)}`, 'info')
+  }
+
+  function stepPlaybackRate (direction) {
+    const current = playbackRate()
+    const index = PLAYBACK_SPEEDS.indexOf(current)
+    const nextIndex = Math.min(PLAYBACK_SPEEDS.length - 1, Math.max(0, index + direction))
+    setPlaybackRate(PLAYBACK_SPEEDS[nextIndex])
   }
 
   async function searchOnlineSubtitles (key, hint, onlineHints = {}) {
@@ -2113,14 +2870,20 @@
     }
   }
 
+  function localSubtitleMatch (entry, preferred = preferredSubtitleLanguage()) {
+    const sidecar = entry.tracks.find((track) => track.id.startsWith('sidecar:') && track.language === preferred)
+    if (sidecar) return sidecar
+    return entry.tracks.find((track) => track.id.startsWith('embedded:') && track.language === preferred) || null
+  }
+
   // The first suitable subtitle is applied automatically: a sidecar in the
-  // user's language wins over the scored online result. Any manual choice
-  // stops this from happening again for the current playback.
+  // user's language wins, then a preferred-language embedded track; either
+  // local match skips the online search entirely. Any manual choice stops this
+  // from happening again for the current playback.
   function maybeAutoSelectSubtitle (key) {
     const entry = state.subtitles[key]
     if (entry.userChosen || entry.autoTried || entry.activeId) return
-    const preferred = preferredSubtitleLanguage()
-    const localMatch = entry.tracks.find((track) => track.id.startsWith('sidecar:') && track.language === preferred)
+    const localMatch = localSubtitleMatch(entry)
     const candidate = localMatch?.id || entry.onlineDefaultId
     if (!candidate) return
     entry.autoTried = true
@@ -2129,15 +2892,57 @@
 
   const SUBTITLE_POSITION_KEY = 'streami-subtitle-position'
   const SUBTITLE_SYNC_KEY = 'streami-subtitle-sync'
+  const SUBTITLE_SIZE_KEY = 'streami-subtitle-size'
+  const SUBTITLE_BACKGROUND_KEY = 'streami-subtitle-background'
 
-  function subtitlePosition () {
-    const value = Number(localSetting(SUBTITLE_POSITION_KEY))
-    return Number.isFinite(value) && value >= 2 && value <= 40 ? value : 10
+  function subtitleTargetKey (key) {
+    const target = key ? state.subtitles[key]?.target : null
+    if (!target) return null
+    if (target.kind === 'torrent') return `torrent:${String(target.infoHash)}:${Number(target.fileIndex)}`
+    if (target.kind === 'library') return `library:${String(target.id)}`
+    return null
   }
 
-  function subtitleSync () {
-    const value = Number(localSetting(SUBTITLE_SYNC_KEY))
-    return Number.isFinite(value) && Math.abs(value) <= 10 ? value : 0
+  function subtitleSettingKey (baseKey, key) {
+    const targetKey = subtitleTargetKey(key)
+    return targetKey ? `${baseKey}:${targetKey}` : baseKey
+  }
+
+  function subtitleNumber (baseKey, key, min, max, fallback) {
+    const scoped = key ? localSetting(subtitleSettingKey(baseKey, key)) : null
+    const raw = scoped != null ? scoped : localSetting(baseKey)
+    const value = Number(raw)
+    return Number.isFinite(value) && value >= min && value <= max ? value : fallback
+  }
+
+  function subtitlePosition (key = null) {
+    return subtitleNumber(SUBTITLE_POSITION_KEY, key, 2, 40, 10)
+  }
+
+  function subtitleSync (key = null) {
+    return Math.round(subtitleNumber(SUBTITLE_SYNC_KEY, key, -10, 10, 0) * 10) / 10
+  }
+
+  function setSubtitlePosition (key, value) {
+    setLocalSetting(subtitleSettingKey(SUBTITLE_POSITION_KEY, key), String(value))
+  }
+
+  function setSubtitleSync (key, value) {
+    setLocalSetting(subtitleSettingKey(SUBTITLE_SYNC_KEY, key), String(value))
+  }
+
+  function subtitleSize () {
+    const raw = localSetting(SUBTITLE_SIZE_KEY)
+    if (!raw) return 1
+    const value = Number(raw)
+    return Number.isFinite(value) && value >= 0.85 && value <= 1.45 ? value : 1
+  }
+
+  function subtitleBackground () {
+    const raw = localSetting(SUBTITLE_BACKGROUND_KEY)
+    if (!raw) return 0.55
+    const value = Number(raw)
+    return Number.isFinite(value) && value >= 0 && value <= 0.8 ? value : 0.55
   }
 
   function subtitleOverlay (key) {
@@ -2145,13 +2950,26 @@
   }
 
   function refreshSubtitleControls () {
-    const position = subtitlePosition()
-    const offset = subtitleSync()
-    for (const node of document.querySelectorAll('.subtitle-position-value')) node.textContent = `${position}%`
-    for (const node of document.querySelectorAll('.subtitle-sync-value')) {
-      node.textContent = `${offset > 0 ? '+' : ''}${offset.toFixed(1)}s`
+    const root = document.documentElement.style
+    root.setProperty('--subtitle-scale', String(subtitleSize()))
+    root.setProperty('--subtitle-bg', String(subtitleBackground()))
+
+    const settingsPosition = subtitlePosition()
+    const settingsOffset = subtitleSync()
+    for (const node of document.querySelectorAll('#view-settings .subtitle-position-value')) node.textContent = `${settingsPosition}%`
+    for (const node of document.querySelectorAll('#view-settings .subtitle-sync-value')) {
+      node.textContent = `${settingsOffset > 0 ? '+' : ''}${settingsOffset.toFixed(1)}s`
     }
-    for (const overlay of document.querySelectorAll('.subtitle-overlay')) overlay.style.bottom = `${position}%`
+
+    const streamPosition = subtitlePosition('stream')
+    const streamOffset = subtitleSync('stream')
+    for (const node of document.querySelectorAll('#view-player .subtitle-position-value')) node.textContent = `${streamPosition}%`
+    for (const node of document.querySelectorAll('#view-player .subtitle-sync-value')) {
+      node.textContent = `${streamOffset > 0 ? '+' : ''}${streamOffset.toFixed(1)}s`
+    }
+
+    if (els.streamSubtitleOverlay) els.streamSubtitleOverlay.style.bottom = `${streamPosition}%`
+    if (els.localSubtitleOverlay) els.localSubtitleOverlay.style.bottom = `${subtitlePosition('local')}%`
   }
 
   function parseVtt (text) {
@@ -2201,7 +3019,7 @@
 
     const video = subtitleVideo(key)
     // Positive sync delays subtitles (they were appearing early).
-    const time = video.currentTime - subtitleSync()
+    const time = video.currentTime - subtitleSync(key)
     let text = ''
     for (const cue of entry.cues) {
       if (cue.start > time) break
@@ -2261,17 +3079,22 @@
     }
 
     if (!entry.target) return
+    const target = entry.target
     entry.loading = true
     renderSubtitleBar(key)
     try {
-      const result = await invoke('loadSubtitle', entry.target, value)
+      const result = await invoke('loadSubtitle', target, value)
+      if (entry.target !== target) return
       attachSubtitleTrack(key, result)
       entry.activeId = value
     } catch (error) {
+      if (entry.target !== target) return
       showToast(error.message, 'error')
     } finally {
-      entry.loading = false
-      renderSubtitleBar(key)
+      if (entry.target === target) {
+        entry.loading = false
+        renderSubtitleBar(key)
+      }
     }
   }
 
@@ -2280,15 +3103,45 @@
     if (!group) return
     const stream = state.activeStream
     const tracks = Array.isArray(stream?.audios) ? stream.audios : []
-    const show = Boolean(stream && stream.transcode && tracks.length > 1)
+    const show = Boolean(stream && tracks.length > 1)
     group.classList.toggle('hidden', !show)
-    if (!show) {
-      els.streamAudioSelect.innerHTML = ''
-      return
+    const key = show
+      ? `${stream.audioIndex || 0}:${tracks.map((track) => `${track.ordinal}:${track.label}`).join('|')}`
+      : ''
+    if (state.audioTracksKey !== key) {
+      state.audioTracksKey = key
+      if (!show) {
+        els.streamAudioSelect.innerHTML = ''
+      } else {
+        els.streamAudioSelect.innerHTML = tracks
+          .map((track) => `<option value="${track.ordinal}"${track.ordinal === (stream.audioIndex || 0) ? ' selected' : ''}>${esc(track.label)}</option>`)
+          .join('')
+      }
     }
-    els.streamAudioSelect.innerHTML = tracks
-      .map((track) => `<option value="${track.ordinal}"${track.ordinal === (stream.audioIndex || 0) ? ' selected' : ''}>${esc(track.label)}</option>`)
-      .join('')
+    if (show) els.streamAudioSelect.value = String(stream.audioIndex || 0)
+  }
+
+  function renderLocalAudioTracks () {
+    const group = els.localAudioGroup
+    if (!group) return
+    const playback = state.localPlayback
+    const tracks = Array.isArray(playback?.audios) ? playback.audios : []
+    const show = Boolean(playback && tracks.length > 1)
+    group.classList.toggle('hidden', !show)
+    const key = show
+      ? `${playback.audioIndex || 0}:${tracks.map((track) => `${track.ordinal}:${track.label}`).join('|')}`
+      : ''
+    if (state.localAudioTracksKey !== key) {
+      state.localAudioTracksKey = key
+      if (!show) {
+        els.localAudioSelect.innerHTML = ''
+      } else {
+        els.localAudioSelect.innerHTML = tracks
+          .map((track) => `<option value="${track.ordinal}"${track.ordinal === (playback.audioIndex || 0) ? ' selected' : ''}>${esc(track.label)}</option>`)
+          .join('')
+      }
+    }
+    if (show) els.localAudioSelect.value = String(playback.audioIndex || 0)
   }
 
   async function switchAudio (audioIndex) {
@@ -2306,9 +3159,45 @@
       state.loadedStreamKey = null
       loadStreamSource(state.activeStream)
       renderAudioTracks()
-      const label = result.audios?.find((track) => track.ordinal === audioIndex)?.label || 'default'
+      const label = result.audios?.find((track) => track.ordinal === result.audioIndex)?.label || 'default'
       showToast(`Audio: ${label}`, 'info')
     } catch (error) {
+      renderAudioTracks()
+      showToast(error.message, 'error')
+    }
+  }
+
+  async function switchLocalAudio (audioIndex) {
+    const playback = state.localPlayback
+    if (!playback?.id) return
+    const entry = findEntry(playback.id)
+    if (!entry) return
+    const video = els.localVideo
+    const startTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
+    const autoplay = !video.paused
+    const previousIndex = playback.audioIndex || 0
+
+    try {
+      const info = await invoke('getLibraryMediaInfo', entry.id, { audioIndex })
+      if (state.localPlayback !== playback) return
+      playback.audios = Array.isArray(info?.audios) ? info.audios : playback.audios
+      playback.audioIndex = Number.isInteger(info?.audioIndex) ? info.audioIndex : 0
+      playback.duration = info?.duration || playback.duration
+      playback.restart = false
+      clearNextUp('local')
+      if (state.mse.video === video) mseStop()
+      pauseVideo(video)
+      video.removeAttribute('src')
+      video.load()
+      applyPlaybackRate(video)
+      setLocalLoader('loading', 'Switching audio…', 'Preparing the selected audio track.')
+      startLocalMedia(entry, playback, info, { startTime, autoplay })
+      renderLocalAudioTracks()
+      const label = playback.audios?.find((track) => track.ordinal === playback.audioIndex)?.label || 'default'
+      showToast(`Audio: ${label}`, 'info')
+    } catch (error) {
+      playback.audioIndex = previousIndex
+      renderLocalAudioTracks()
       showToast(error.message, 'error')
     }
   }
@@ -2339,36 +3228,93 @@
     discover.streamsLoading = false
     discover.streamsError = null
     discover.streamsLabel = ''
+    discover.streamFilters = { quality: '', provider: '', minSeeders: 0 }
     discover.titleSeq += 1
     discover.streamSeq += 1
+  }
+
+  function normalizeDiscoverGenre (mediaType, genre) {
+    const value = String(genre || '')
+    const options = mediaType === 'anime' ? ANIME_GENRES : GENRES
+    return options.includes(value) ? value : ''
   }
 
   async function loadCatalog (catalogId = state.discover.catalog, { search = '', genre = state.discover.genre } = {}) {
     const discover = state.discover
     discover.catalog = catalogId
     discover.query = search
-    discover.genre = genre
+    discover.genre = normalizeDiscoverGenre(discover.mediaType, genre)
     discover.movies = []
     discover.loading = true
+    discover.loadingMore = false
+    discover.hasMore = false
+    discover.page = 1
+    discover.nextSkip = 0
     discover.error = null
     resetDiscoverDetail(discover)
     const seq = ++discover.listSeq
     markDiscoverDirty()
 
     try {
-      const movies = discover.mediaType === 'anime'
-        ? await invoke('animeList', { search, sort: catalogId === 'imdbRating' ? 'score' : 'popular' })
+      const result = discover.mediaType === 'anime'
+        ? await invoke('animeListPage', {
+            search,
+            sort: catalogId === 'imdbRating' ? 'score' : 'popular',
+            genre: discover.genre,
+            page: 1
+          })
         : search
           ? await invoke('catalogSearch', discover.mediaType, search, discover.genre)
-          : await invoke('catalogList', discover.mediaType, catalogId, discover.genre)
+          : await invoke('catalogListPage', discover.mediaType, catalogId, discover.genre, { skip: 0 })
       if (seq !== discover.listSeq) return
-      discover.movies = movies
+      const items = Array.isArray(result) ? result : Array.isArray(result?.items) ? result.items : []
+      discover.movies = items
+      discover.hasMore = Boolean(result?.hasMore)
+      discover.page = Number.isInteger(result?.page) ? result.page : 1
+      discover.nextSkip = Number.isInteger(result?.nextSkip) ? result.nextSkip : items.length
     } catch (error) {
       if (seq !== discover.listSeq) return
       discover.error = error.message
     } finally {
       if (seq === discover.listSeq) {
         discover.loading = false
+        markDiscoverDirty()
+      }
+    }
+  }
+
+  async function loadMoreCatalog () {
+    const discover = state.discover
+    if (discover.loading || discover.loadingMore || !discover.hasMore || discover.selected || discover.error) return
+    discover.loadingMore = true
+    markDiscoverDirty()
+    const seq = discover.listSeq
+
+    try {
+      const result = discover.mediaType === 'anime'
+        ? await invoke('animeListPage', {
+            search: discover.query,
+            sort: discover.catalog === 'imdbRating' ? 'score' : 'popular',
+            genre: discover.genre,
+            page: discover.page + 1
+          })
+        : await invoke('catalogListPage', discover.mediaType, discover.catalog, discover.genre, { skip: discover.nextSkip })
+      if (seq !== discover.listSeq) return
+      const items = Array.isArray(result) ? result : Array.isArray(result?.items) ? result.items : []
+      const seen = new Set(discover.movies.map((movie) => movie.id))
+      discover.movies = [...discover.movies, ...items.filter((movie) => !seen.has(movie.id))]
+      discover.hasMore = Boolean(result?.hasMore) && items.length > 0
+      if (discover.mediaType === 'anime') {
+        discover.page = Number.isInteger(result?.page) ? result.page : discover.page + 1
+      } else {
+        discover.nextSkip = Number.isInteger(result?.nextSkip) ? result.nextSkip : discover.nextSkip + items.length
+      }
+    } catch (error) {
+      if (seq !== discover.listSeq) return
+      showToast(error.message, 'error')
+    } finally {
+      if (seq === discover.listSeq) {
+        discover.loadingMore = false
         markDiscoverDirty()
       }
     }
@@ -2389,6 +3335,7 @@
     discover.streamsLoading = false
     discover.streamsError = null
     discover.streamsLabel = ''
+    discover.streamFilters = { quality: '', provider: '', minSeeders: 0 }
     const seq = ++discover.titleSeq
     discover.streamSeq += 1
     markDiscoverDirty()
@@ -2443,6 +3390,12 @@
       .then((streams) => {
         if (seq !== discover.streamSeq) return
         discover.streams = streams
+        const providers = new Set(streams.map((option) => option.provider || ''))
+        if (discover.streamFilters.provider === '__none__') {
+          if (!providers.has('')) discover.streamFilters.provider = ''
+        } else if (discover.streamFilters.provider && !providers.has(discover.streamFilters.provider)) {
+          discover.streamFilters.provider = ''
+        }
       })
       .catch((error) => {
         if (seq !== discover.streamSeq) return
@@ -2497,17 +3450,15 @@
     renderGenreTabs()
     renderDiscoverStatus()
     renderDiscoverGrid()
+    renderDiscoverMore()
     renderDiscoverDetail()
   }
 
   function renderGenreTabs () {
     if (!els.discoverGenres) return
-    if (state.discover.mediaType === 'anime') {
-      els.discoverGenres.innerHTML = ''
-      return
-    }
     const current = state.discover.genre
-    els.discoverGenres.innerHTML = ['', ...GENRES]
+    const genres = state.discover.mediaType === 'anime' ? ANIME_GENRES : GENRES
+    els.discoverGenres.innerHTML = ['', ...genres]
       .map((genre) => `<button class="catalog-tab genre-tab${genre === current ? ' is-active' : ''}" type="button" data-action="discover-genre" data-genre="${esc(genre)}">${genre ? esc(genre) : 'All genres'}</button>`)
       .join('')
   }
@@ -2537,7 +3488,7 @@
       return
     }
     if (discover.movies.length === 0) {
-      const noun = discover.mediaType === 'series' ? 'series' : 'movies'
+      const noun = discover.mediaType === 'series' ? 'series' : discover.mediaType === 'anime' ? 'anime' : 'movies'
       const label = discover.query ? `No ${noun} found for “${esc(discover.query)}”.` : `No ${noun} in this catalog right now.`
       els.discoverStatus.innerHTML = `<div class="catalog-note"><span>${label}</span></div>`
       return
@@ -2552,6 +3503,16 @@
       return
     }
     els.discoverGrid.innerHTML = discover.movies.map(renderPosterCard).join('')
+  }
+
+  function renderDiscoverMore () {
+    if (!els.discoverMore) return
+    const discover = state.discover
+    if (discover.selected || discover.loading || discover.error || !discover.hasMore || discover.movies.length === 0) {
+      els.discoverMore.innerHTML = ''
+      return
+    }
+    els.discoverMore.innerHTML = `<button class="btn btn-secondary" type="button" data-action="discover-load-more" ${discover.loadingMore ? 'disabled' : ''}>${discover.loadingMore ? '<span class="spinner spinner-xs" aria-hidden="true"></span>Loading…' : 'Load more'}</button>`
   }
 
   function renderPosterCard (movie) {
@@ -2649,13 +3610,75 @@
       </button>`
   }
 
+  function torrentOptionMatches (option) {
+    const filters = state.discover.streamFilters
+    if (filters.quality && option.quality !== filters.quality) return false
+    if (filters.provider === '__none__') {
+      if (option.provider) return false
+    } else if (filters.provider && option.provider !== filters.provider) {
+      return false
+    }
+    if (filters.minSeeders && Number(option.seeders || 0) < filters.minSeeders) return false
+    return true
+  }
+
+  function filteredTorrentOptions () {
+    return state.discover.streams
+      .map((option, index) => ({ option, index }))
+      .filter(({ option }) => torrentOptionMatches(option))
+  }
+
+  function renderTorrentFilters () {
+    const discover = state.discover
+    if (!discover.streams.length) return ''
+    const filters = discover.streamFilters
+    const providers = [...new Set(discover.streams.map((option) => option.provider || ''))]
+    providers.sort((a, b) => {
+      if (!a) return 1
+      if (!b) return -1
+      return a.localeCompare(b)
+    })
+    const hasNone = providers.includes('')
+    const active = Boolean(filters.quality || filters.provider || filters.minSeeders)
+    return `
+      <div class="torrent-filters">
+        <div class="catalog-tabs torrent-quality-tabs" role="tablist" aria-label="Quality">
+          <button class="catalog-tab${filters.quality === '' ? ' is-active' : ''}" type="button" data-action="discover-stream-quality" data-quality="">All</button>
+          ${TORRENT_QUALITIES.map((quality) => `<button class="catalog-tab${filters.quality === quality ? ' is-active' : ''}" type="button" data-action="discover-stream-quality" data-quality="${esc(quality)}">${esc(quality)}</button>`).join('')}
+        </div>
+        <div class="torrent-filter-selects">
+          <label class="torrent-filter">
+            <span>Provider</span>
+            <select class="settings-select" id="stream-provider-filter">
+              <option value="">All providers</option>
+              ${providers.filter(Boolean).map((provider) => `<option value="${esc(provider)}"${filters.provider === provider ? ' selected' : ''}>${esc(provider)}</option>`).join('')}
+              ${hasNone ? `<option value="__none__"${filters.provider === '__none__' ? ' selected' : ''}>No provider</option>` : ''}
+            </select>
+          </label>
+          <label class="torrent-filter">
+            <span>Min seeders</span>
+            <select class="settings-select" id="stream-seeders-filter">
+              ${TORRENT_SEEDER_FILTERS.map((count) => `<option value="${count}"${Number(filters.minSeeders) === count ? ' selected' : ''}>${count === 0 ? 'Any' : `${count}+`}</option>`).join('')}
+            </select>
+          </label>
+          ${active ? '<button class="btn btn-secondary btn-sm" type="button" data-action="discover-clear-stream-filters">Clear filters</button>' : ''}
+        </div>
+      </div>`
+  }
+
   function renderTorrentSection () {
     const discover = state.discover
+    const filtered = filteredTorrentOptions()
+    const count = discover.streamsLoading
+      ? 'Searching…'
+      : discover.streams.length
+        ? (filtered.length === discover.streams.length ? `${discover.streams.length} found` : `${filtered.length} of ${discover.streams.length}`)
+        : ''
     return `
       <section class="torrent-options">
         <div class="section-head">
           <h2>Torrent options${discover.streamsLabel ? `<span class="section-label">${esc(discover.streamsLabel)}</span>` : ''}</h2>
-          <span class="section-meta">${discover.streamsLoading ? 'Searching…' : discover.streams.length ? `${discover.streams.length} found` : ''}</span>
+          <span class="section-meta">${count}</span>
         </div>
         ${renderTorrentOptions()}
       </section>`
@@ -2672,7 +3695,12 @@
     if (discover.streams.length === 0) {
       return '<div class="catalog-note"><span>No torrents found for this title. It may be too obscure, or the index service may be down.</span></div>'
     }
-    return discover.streams.map(renderTorrentOption).join('')
+    const filters = renderTorrentFilters()
+    const options = filteredTorrentOptions()
+    if (options.length === 0) {
+      return `${filters}<div class="catalog-note"><span>No torrents match these filters.</span><button class="btn btn-secondary btn-sm" type="button" data-action="discover-clear-stream-filters">Clear filters</button></div>`
+    }
+    return `${filters}${options.map(({ option, index }) => renderTorrentOption(option, index)).join('')}`
   }
 
   function discoverEntity () {
@@ -2706,7 +3734,7 @@
     const seedsClass = option.seeders > 0 ? 'has-seeds' : 'is-dead'
 
     return `
-      <article class="torrent-option">
+      <article class="torrent-option" data-quality="${esc(option.quality)}" data-provider="${esc(option.provider || '')}">
         <span class="quality-badge ${qualityClass}">${esc(option.quality)}</span>
         <div class="option-main">
           <strong class="option-title" title="${esc(option.fileName || option.releaseName)}">${esc(option.releaseName)}</strong>
@@ -2730,6 +3758,7 @@
   const SUBTITLE_LANGUAGE_KEY = 'streami-subtitle-language'
   const REMEMBER_VOLUME_KEY = 'streami-remember-volume'
   const VOLUME_KEY = 'streami-volume'
+  const PLAYBACK_RATE_KEY = 'streami-playback-rate'
 
   function localSetting (key) {
     try { return localStorage.getItem(key) } catch { return null }
@@ -2771,6 +3800,8 @@
       }
     } catch {}
     if (els.subtitleLanguage) els.subtitleLanguage.value = localSetting(SUBTITLE_LANGUAGE_KEY) || ''
+    if (els.subtitleSize) els.subtitleSize.value = String(subtitleSize())
+    if (els.subtitleBackground) els.subtitleBackground.value = String(subtitleBackground())
     if (els.rememberVolume) els.rememberVolume.checked = localSetting(REMEMBER_VOLUME_KEY) !== 'off'
   }
 
@@ -2950,9 +3981,141 @@
     }
   }
 
+  function hasDraggedPayload (event) {
+    const types = Array.from(event.dataTransfer?.types || [])
+    return types.includes('Files') || types.includes('text/plain') || types.includes('text/uri-list')
+  }
+
+  function showDropOverlay () {
+    if (!els.dropOverlay) return
+    els.dropOverlay.classList.remove('hidden')
+    els.dropOverlay.setAttribute('aria-hidden', 'false')
+  }
+
+  function hideDropOverlay () {
+    if (!els.dropOverlay) return
+    els.dropOverlay.classList.add('hidden')
+    els.dropOverlay.setAttribute('aria-hidden', 'true')
+  }
+
+  function extractMagnet (text) {
+    const match = /magnet:\?[^\s"'<>]+/i.exec(String(text || ''))
+    return match ? match[0] : ''
+  }
+
+  function revealAddedTorrent (infoHash) {
+    if (!infoHash) return
+    state.scrollToTorrent = infoHash
+    if (state.view === 'discover') renderBrowseTorrents()
+  }
+
+  async function addDroppedTorrentFiles (files) {
+    let added = 0
+    let existing = 0
+    let lastHash = null
+    for (const file of files.slice(0, 10)) {
+      if (file.size > 20 * 1024 * 1024) {
+        showToast('This .torrent file is too large.', 'error')
+        continue
+      }
+      try {
+        const buffer = await file.arrayBuffer()
+        const result = await invoke('addTorrentFileBuffer', buffer)
+        if (result?.existing) {
+          existing += 1
+        } else {
+          added += 1
+          lastHash = result?.infoHash || null
+        }
+      } catch (error) {
+        showToast(error?.message || `Could not add ${file.name}.`, 'error')
+      }
+    }
+    if (lastHash) revealAddedTorrent(lastHash)
+    if (added > 0) {
+      showToast(added === 1 ? 'Torrent added.' : `${added} torrents added.`, 'success')
+    } else if (existing > 0) {
+      showToast(existing === 1 ? 'This torrent is already open in Stream.' : 'These torrents are already open in Stream.', 'info')
+    }
+  }
+
+  async function addDroppedMagnet (magnet, { navigate = false } = {}) {
+    const result = await invoke('addMagnet', magnet)
+    if (result?.existing) {
+      showToast('This torrent is already open in Stream.', 'info')
+    } else {
+      showToast('Magnet added.', 'success')
+    }
+    if (navigate && state.view !== 'discover') setView('discover')
+    revealAddedTorrent(result?.infoHash)
+  }
+
+  async function openExternalMagnet (magnet) {
+    const link = extractMagnet(magnet)
+    if (!link) return
+    await addDroppedMagnet(link, { navigate: true })
+  }
+
+  async function handleDrop (event) {
+    const transfer = event.dataTransfer
+    if (!transfer) return
+    const files = Array.from(transfer.files || [])
+    const torrentFiles = files.filter((file) => /\.torrent$/i.test(file.name || ''))
+    if (torrentFiles.length > 0) {
+      await addDroppedTorrentFiles(torrentFiles)
+      return
+    }
+    const text = `${transfer.getData('text/uri-list') || ''}\n${transfer.getData('text/plain') || ''}`.trim()
+    const magnet = extractMagnet(text)
+    if (magnet) {
+      await addDroppedMagnet(magnet)
+      return
+    }
+    if (files.length > 0 || text) showToast('Drop a .torrent file or a magnet link.', 'error')
+  }
+
+  function bindDropEvents () {
+    window.addEventListener('dragenter', (event) => {
+      if (!hasDraggedPayload(event)) return
+      event.preventDefault()
+      state.dragDepth += 1
+      showDropOverlay()
+    })
+
+    window.addEventListener('dragover', (event) => {
+      event.preventDefault()
+      if (!hasDraggedPayload(event)) return
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+      showDropOverlay()
+    })
+
+    window.addEventListener('dragleave', (event) => {
+      const leftWindow = event.clientX <= 0 || event.clientY <= 0 || event.clientX >= window.innerWidth || event.clientY >= window.innerHeight
+      state.dragDepth = leftWindow ? 0 : Math.max(0, state.dragDepth - 1)
+      if (state.dragDepth === 0) hideDropOverlay()
+    })
+
+    window.addEventListener('drop', (event) => {
+      event.preventDefault()
+      state.dragDepth = 0
+      hideDropOverlay()
+      handleDrop(event).catch((error) => {
+        showToast(error?.message || 'Could not add the dropped item.', 'error')
+      })
+    })
+  }
+
   async function openDownloadsFolder () {
     try {
       await invoke('openDownloadsFolder')
+    } catch (error) {
+      showToast(error.message, 'error')
+    }
+  }
+
+  async function showLibraryItemInFolder (id) {
+    try {
+      await invoke('showLibraryItemInFolder', id)
     } catch (error) {
       showToast(error.message, 'error')
     }
@@ -2969,9 +4132,14 @@
   async function startDownloadAll (hash) {
     const torrent = findTorrent(hash)
     if (!torrent) return
+    if (torrent.filesTruncated && !state.fullTorrentFiles.has(hash)) {
+      await loadTorrentFiles(hash)
+      if (!state.fullTorrentFiles.has(hash)) return
+    }
+    const files = torrentFilesFor(findTorrent(hash) || torrent)
     const selected = new Set(torrent.download?.fileIndices || [])
     const saved = new Set(state.snapshot.library.filter((entry) => entry.infoHash === hash).map((entry) => entry.fileIndex))
-    const indices = torrent.files
+    const indices = files
       .filter((file) => !selected.has(file.index) && !saved.has(file.index))
       .map((file) => file.index)
     if (indices.length === 0) return
@@ -2989,6 +4157,14 @@
   async function resumeDownload (hash) {
     try {
       await invoke('resumeDownload', hash)
+    } catch (error) {
+      showToast(error.message, 'error')
+    }
+  }
+
+  async function moveDownloadInQueue (hash, direction) {
+    try {
+      await invoke('moveDownloadInQueue', hash, direction)
     } catch (error) {
       showToast(error.message, 'error')
     }
@@ -3028,10 +4204,13 @@
       return
     }
 
+    const isLocal = entry.source === 'local'
     openModal({
-      title: 'Delete from Library?',
-      message: `"${entry.title}" will be removed from Streami and deleted from this computer. This cannot be undone.`,
-      confirmLabel: 'Delete file',
+      title: isLocal ? 'Remove from Library?' : 'Delete from Library?',
+      message: isLocal
+        ? `"${entry.title}" will be removed from Streami. The original file stays on your computer.`
+        : `"${entry.title}" will be removed from Streami and deleted from this computer. This cannot be undone.`,
+      confirmLabel: isLocal ? 'Remove from Library' : 'Delete file',
       cancelLabel: 'Keep it',
       danger: true,
       onConfirm: async () => {
@@ -3039,7 +4218,7 @@
         if (state.localPlayback?.id === id) closeLocalPlayback({ release: true })
         await refreshState()
         if (state.view === 'watch') setView('library')
-        showToast(`"${entry.title}" was deleted from your Library.`, 'info')
+        showToast(isLocal ? `"${entry.title}" was removed from your Library.` : `"${entry.title}" was deleted from your Library.`, 'info')
       }
     })
   }
@@ -3094,7 +4273,7 @@
         if (!hash || !Number.isInteger(index)) return
         const key = `stream:${hash}:${index}`
         if (state.pending.has(key)) return
-        // The 500 ms snapshot render replaces this button, so a plain
+        // The periodic snapshot render replaces this button, so a plain
         // `target.disabled = true` would not survive. Track it in state.
         state.pending.add(key)
         renderCurrentView()
@@ -3167,6 +4346,16 @@
           }
         }
         break
+      case 'move-download':
+        if (target.dataset.hash && target.dataset.direction) {
+          target.disabled = true
+          try {
+            await moveDownloadInQueue(target.dataset.hash, target.dataset.direction)
+          } finally {
+            if (target.isConnected) target.disabled = false
+          }
+        }
+        break
       case 'retry-peers':
         if (target.dataset.hash) {
           target.disabled = true
@@ -3199,7 +4388,11 @@
         const hash = target.dataset.hash
         if (!hash) return
         if (state.expanded.has(hash)) state.expanded.delete(hash)
-        else state.expanded.add(hash)
+        else {
+          state.expanded.add(hash)
+          const torrent = findTorrent(hash)
+          if (torrent?.filesTruncated && !state.fullTorrentFiles.has(hash)) await loadTorrentFiles(hash)
+        }
         renderStreamList()
         break
       }
@@ -3211,6 +4404,40 @@
         renderLibrary()
         break
       }
+      case 'add-local-video': {
+        target.disabled = true
+        try {
+          const result = await invoke('addLocalVideo')
+          if (result?.canceled) break
+          await refreshState()
+          if (result?.id) {
+            showToast(
+              result.existing ? `"${result.title}" is already in your Library.` : `Added "${result.title}" to your Library.`,
+              result.existing ? 'info' : 'success'
+            )
+            playLocal(result.id)
+          }
+        } catch (error) {
+          showToast(error.message, 'error')
+        } finally {
+          if (target.isConnected) target.disabled = false
+        }
+        break
+      }
+      case 'library-filter':
+        if (target.dataset.filter) {
+          state.libraryView.filter = target.dataset.filter
+          renderLibrary()
+        }
+        break
+      case 'library-clear-filters':
+        state.libraryView.query = ''
+        state.libraryView.filter = 'all'
+        renderLibrary()
+        break
+      case 'toggle-pip':
+        await togglePictureInPicture(target.dataset.target === 'local' ? 'local' : 'stream')
+        break
       case 'close-player':
         closeActiveStream()
         setView('discover')
@@ -3219,13 +4446,43 @@
         retryStream()
         break
       case 'play-local':
-        if (target.dataset.id) playLocal(target.dataset.id)
+        if (target.dataset.id) playLocal(target.dataset.id, { restart: target.dataset.restart === '1' })
         break
+      case 'restart-local':
+        restartLocalPlayback()
+        break
+      case 'next-episode': {
+        const key = target.dataset.key === 'local' ? 'local' : 'stream'
+        const next = nextUpDescriptor(key)
+        if (!next) break
+        clearNextUp(key)
+        if (next.kind === 'library') {
+          playLocal(next.id)
+        } else if (next.kind === 'torrent') {
+          startStream(next.infoHash, next.fileIndex).catch((error) => {
+            showToast(error?.message || 'Could not play the next episode.', 'error')
+          })
+        }
+        break
+      }
+      case 'play-next': {
+        const key = target.dataset.key === 'local' ? 'local' : 'stream'
+        playNextUp(key)
+        break
+      }
+      case 'cancel-next': {
+        const key = target.dataset.key === 'local' ? 'local' : 'stream'
+        clearNextUp(key)
+        break
+      }
       case 'back-library':
         setView('library')
         break
       case 'ask-delete-library':
         if (target.dataset.id) askDeleteLibrary(target.dataset.id)
+        break
+      case 'show-in-folder':
+        if (target.dataset.id) await showLibraryItemInFolder(target.dataset.id)
         break
       case 'ask-delete-current':
         if (state.localPlayback?.id) askDeleteLibrary(state.localPlayback.id)
@@ -3254,6 +4511,9 @@
       case 'discover-genre':
         loadCatalog(state.discover.catalog, { search: state.discover.query, genre: target.dataset.genre || '' })
         break
+      case 'discover-load-more':
+        await loadMoreCatalog()
+        break
       case 'discover-open':
         if (target.dataset.id) openDiscoverTitle(target.dataset.id)
         break
@@ -3265,6 +4525,14 @@
         break
       case 'discover-episode':
         if (target.dataset.id) selectEpisode(target.dataset.id)
+        break
+      case 'discover-stream-quality':
+        state.discover.streamFilters.quality = target.dataset.quality || ''
+        markDiscoverDirty()
+        break
+      case 'discover-clear-stream-filters':
+        state.discover.streamFilters = { quality: '', provider: '', minSeeders: 0 }
+        markDiscoverDirty()
         break
       case 'player-file': {
         const hash = target.dataset.hash
@@ -3333,13 +4601,14 @@
       case 'subtitle-tweak': {
         const kind = target.dataset.kind
         const delta = Number(target.dataset.delta) || 0
+        const key = target.closest('#view-player') ? 'stream' : target.closest('#view-watch') ? 'local' : null
         if (kind === 'position') {
-          const next = Math.min(40, Math.max(2, subtitlePosition() + delta))
-          setLocalSetting(SUBTITLE_POSITION_KEY, String(next))
+          const next = Math.min(40, Math.max(2, subtitlePosition(key) + delta))
+          setSubtitlePosition(key, next)
           refreshSubtitleControls()
         } else if (kind === 'sync') {
-          const next = Math.round(Math.max(-10, Math.min(10, subtitleSync() + delta)) * 10) / 10
-          setLocalSetting(SUBTITLE_SYNC_KEY, String(next))
+          const next = Math.round(Math.max(-10, Math.min(10, subtitleSync(key) + delta)) * 10) / 10
+          setSubtitleSync(key, next)
           refreshSubtitleControls()
           updateSubtitleOverlay('stream')
           updateSubtitleOverlay('local')
@@ -3407,15 +4676,18 @@
 
   const MEDIA_SEEK_STEP = 10
   const MEDIA_VOLUME_STEP = 0.1
+  const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+  const DEFAULT_PLAYBACK_RATE = 1
 
   function activeMediaElement () {
     if (state.view === 'player' && state.activeStream) return els.streamVideo
     if (state.view === 'watch' && state.localPlayback) return els.localVideo
-    return null
+    return document.pictureInPictureElement instanceof HTMLVideoElement ? document.pictureInPictureElement : null
   }
 
   /**
-   * Space: play/pause, Left/Right: seek, Up/Down: volume.
+   * Space: play/pause, Left/Right: seek, Up/Down: volume,
+   * [ / ]: slower/faster, 0: reset speed, P: Picture-in-Picture.
    * Returns true when the key was handled.
    */
   function handleMediaKey (event) {
@@ -3458,6 +4730,23 @@
         event.preventDefault()
         video.muted = !video.muted
         return true
+      case '[':
+        event.preventDefault()
+        stepPlaybackRate(-1)
+        return true
+      case ']':
+        event.preventDefault()
+        stepPlaybackRate(1)
+        return true
+      case '0':
+        event.preventDefault()
+        setPlaybackRate(DEFAULT_PLAYBACK_RATE)
+        return true
+      case 'p':
+      case 'P':
+        event.preventDefault()
+        togglePictureInPicture(video === els.localVideo ? 'local' : 'stream')
+        return true
       default:
         return false
     }
@@ -3480,9 +4769,21 @@
       else loadCatalog(state.discover.catalog)
     })
 
+    els.librarySearch.addEventListener('input', () => {
+      state.libraryView.query = els.librarySearch.value
+      renderLibrary()
+    })
+    els.librarySort.addEventListener('change', () => {
+      state.libraryView.sort = els.librarySort.value
+      renderLibrary()
+    })
+
     els.streamSubtitleSelect.addEventListener('change', () => changeSubtitle('stream', els.streamSubtitleSelect.value))
     els.localSubtitleSelect.addEventListener('change', () => changeSubtitle('local', els.localSubtitleSelect.value))
     els.streamAudioSelect.addEventListener('change', () => switchAudio(Number(els.streamAudioSelect.value)))
+    els.localAudioSelect.addEventListener('change', () => switchLocalAudio(Number(els.localAudioSelect.value)))
+    els.streamSpeedSelect.addEventListener('change', () => setPlaybackRate(Number(els.streamSpeedSelect.value)))
+    els.localSpeedSelect.addEventListener('change', () => setPlaybackRate(Number(els.localSpeedSelect.value)))
 
     els.closeToTray.addEventListener('change', async () => {
       const wanted = els.closeToTray.checked
@@ -3506,7 +4807,27 @@
     })
 
     els.subtitleLanguage.addEventListener('change', () => setLocalSetting(SUBTITLE_LANGUAGE_KEY, els.subtitleLanguage.value))
+    els.subtitleSize.addEventListener('change', () => {
+      setLocalSetting(SUBTITLE_SIZE_KEY, els.subtitleSize.value)
+      refreshSubtitleControls()
+    })
+    els.subtitleBackground.addEventListener('change', () => {
+      setLocalSetting(SUBTITLE_BACKGROUND_KEY, els.subtitleBackground.value)
+      refreshSubtitleControls()
+    })
     els.rememberVolume.addEventListener('change', () => setLocalSetting(REMEMBER_VOLUME_KEY, els.rememberVolume.checked ? 'on' : 'off'))
+
+    document.addEventListener('change', (event) => {
+      const target = event.target
+      if (!(target instanceof HTMLSelectElement)) return
+      if (target.id === 'stream-provider-filter') {
+        state.discover.streamFilters.provider = target.value
+        markDiscoverDirty()
+      } else if (target.id === 'stream-seeders-filter') {
+        state.discover.streamFilters.minSeeders = Number(target.value) || 0
+        markDiscoverDirty()
+      }
+    })
 
     // Remote posters can fail (offline, blocked host); show the fallback art.
     document.addEventListener('error', (event) => {
@@ -3558,9 +4879,21 @@
         event.preventDefault()
         els.magnetInput.focus()
         els.magnetInput.select()
+        return
+      }
+
+      if (event.key === '/' && !state.modal && state.view === 'library' && !isTypingTarget(event.target)) {
+        event.preventDefault()
+        els.librarySearch.focus()
+        els.librarySearch.select()
+        return
       }
     })
     document.addEventListener('fullscreenchange', () => syncFullscreen(Boolean(document.fullscreenElement)))
+    window.addEventListener('beforeunload', () => {
+      savePlaybackProgress('stream', { force: true })
+      savePlaybackProgress('local', { force: true })
+    })
   }
 
   function bindVideoEvents () {
@@ -3584,7 +4917,25 @@
       for (const event of ['timeupdate', 'seeked', 'play', 'pause', 'ratechange']) {
         video.addEventListener(event, () => updateSubtitleOverlay(video === els.streamVideo ? 'stream' : 'local'))
       }
+      video.addEventListener('ratechange', () => syncPlaybackRateControls(video.playbackRate))
+      const progressKey = video === els.streamVideo ? 'stream' : 'local'
+      video.addEventListener('playing', () => {
+        state.playbackProgress[progressKey].started = true
+        clearNextUp(progressKey)
+      })
+      video.addEventListener('timeupdate', () => savePlaybackProgress(progressKey))
+      video.addEventListener('pause', () => savePlaybackProgress(progressKey, { force: true }))
+      video.addEventListener('seeked', () => {
+        if (video.paused) savePlaybackProgress(progressKey, { force: true })
+      })
+      video.addEventListener('ended', () => {
+        clearPlaybackProgress(progressKey)
+        handleEnded(progressKey)
+      })
+      video.addEventListener('enterpictureinpicture', syncPictureInPictureButtons)
+      video.addEventListener('leavepictureinpicture', syncPictureInPictureButtons)
       applyRememberedVolume(video)
+      applyPlaybackRate(video)
     }
 
     streamVideo.addEventListener('waiting', () => {
@@ -3656,6 +5007,9 @@
     refreshSubtitleControls()
     bindStaticEvents()
     bindVideoEvents()
+    syncPlaybackRateControls()
+    syncPictureInPictureButtons()
+    bindDropEvents()
 
     if (!api) {
       hideBoot()
@@ -3673,6 +5027,12 @@
 
     api.onNotice((notice) => {
       if (notice?.message) showToast(notice.message, notice.kind || 'info')
+    })
+
+    api.onOpenMagnet((magnet) => {
+      openExternalMagnet(magnet).catch((error) => {
+        showToast(error?.message || 'Could not add this magnet link.', 'error')
+      })
     })
 
     api.onFullscreen((isFullscreen) => {

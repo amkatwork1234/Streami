@@ -120,3 +120,36 @@ export function detectSubtitleFormat (name, text) {
   if (/\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->/.test(body)) return 'srt'
   return 'srt'
 }
+
+/**
+ * Decode subtitle bytes to text. Handles UTF-8/UTF-16 BOMs and falls back to
+ * Windows-1252 for legacy SRT files that are not valid UTF-8.
+ */
+export function decodeSubtitleText (buffer) {
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || [])
+  let text
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    text = bytes.subarray(3).toString('utf8')
+  } else if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    text = bytes.subarray(2).toString('utf16le')
+  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    const swapped = Buffer.from(bytes.subarray(2))
+    for (let index = 0; index + 1 < swapped.length; index += 2) {
+      const byte = swapped[index]
+      swapped[index] = swapped[index + 1]
+      swapped[index + 1] = byte
+    }
+    text = swapped.toString('utf16le')
+  } else {
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      try {
+        text = new TextDecoder('windows-1252').decode(bytes)
+      } catch {
+        text = bytes.toString('latin1')
+      }
+    }
+  }
+  return text.replace(/^\uFEFF/, '')
+}

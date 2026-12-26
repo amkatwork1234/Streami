@@ -8,10 +8,15 @@
   "author": "Streami",
   "license": "MIT",
   "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "bun@1.4.2",
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
     "test": "node test/smoke.mjs",
+    "test:player": "electron --no-sandbox test/player-electron.cjs",
     "dist": "electron-builder"
   },
   "dependencies": {
@@ -30,6 +35,14 @@
   "build": {
     "appId": "app.streami.desktop",
     "productName": "Streami",
+    "protocols": [
+      {
+        "name": "Streami Magnet Link",
+        "schemes": [
+          "magnet"
+        ]
+      }
+    ],
     "files": [
       "src/**/*",
       "assets/**/*",

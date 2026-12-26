@@ -92,6 +92,15 @@
       <circle cx="12" cy="12" r="8.5"/>
       <path d="M12 7.5V12l3 2"/>
     </symbol>
+    <symbol id="i-speed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4.5 16.5a8.5 8.5 0 1 1 15 0"/>
+      <path d="m12 13 3.5-4.5"/>
+      <circle cx="12" cy="13" r="1.2" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="i-pip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3" y="5" width="18" height="14" rx="2.5"/>
+      <rect x="12" y="11" width="7" height="5" rx="1.2"/>
+    </symbol>
     <symbol id="i-hard-drive" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <rect x="3.5" y="5" width="17" height="14" rx="2.5"/>
       <path d="M3.5 14h17"/>
@@ -209,6 +218,7 @@
                     <svg class="icon"><use href="#i-retry"></use></svg>Try again
                   </button>
                 </div>
+                <div class="next-up hidden" id="stream-next-up"></div>
               </div>
               <div class="now-bar">
                 <div class="now-main">
@@ -220,9 +230,13 @@
                   </div>
                 </div>
                 <div class="now-actions">
+                  <button class="btn btn-secondary btn-sm hidden" id="stream-next-button" type="button" data-action="next-episode" data-key="stream">Next episode</button>
                   <div id="stream-save-slot"></div>
                   <button class="icon-btn" id="stream-download-sub" type="button" data-action="download-video-subtitle" disabled title="Download the video and the selected subtitle" aria-label="Download the video and the selected subtitle">
                     <svg class="icon"><use href="#i-download"></use></svg>
+                  </button>
+                  <button class="icon-btn" id="stream-pip-button" type="button" data-action="toggle-pip" data-target="stream" title="Picture-in-Picture" aria-label="Picture-in-Picture" aria-pressed="false">
+                    <svg class="icon"><use href="#i-pip"></use></svg>
                   </button>
                   <button class="icon-btn" type="button" data-action="close-player" aria-label="Close player" title="Close player">
                     <svg class="icon"><use href="#i-x"></use></svg>
@@ -250,6 +264,22 @@
                   <button class="icon-btn subtitle-save" type="button" id="stream-subtitle-save" data-action="save-subtitle" data-target="stream" disabled title="Save the selected subtitle" aria-label="Save the selected subtitle">
                     <svg class="icon"><use href="#i-download"></use></svg>
                   </button>
+                </div>
+                <div class="subtitle-group speed-group">
+                  <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-speed"></use></svg>
+                  <label class="subtitle-label" for="stream-speed-select">Speed</label>
+                  <span class="subtitle-field">
+                    <select class="subtitle-select speed-select" id="stream-speed-select" title="Playback speed ([ / ])">
+                      <option value="0.5">0.5x</option>
+                      <option value="0.75">0.75x</option>
+                      <option value="1" selected>1x</option>
+                      <option value="1.25">1.25x</option>
+                      <option value="1.5">1.5x</option>
+                      <option value="1.75">1.75x</option>
+                      <option value="2">2x</option>
+                    </select>
+                    <svg class="icon subtitle-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                  </span>
                 </div>
                 <div class="subtitle-tweaks" role="group" aria-label="Subtitle adjustments">
                   <div class="tweak-group" role="group" aria-label="Subtitle position">
@@ -331,6 +361,7 @@
 
           <div id="discover-status"></div>
           <div class="poster-grid" id="discover-grid"></div>
+          <div class="discover-more" id="discover-more"></div>
           <div id="discover-detail"></div>
         </section>
 
@@ -342,10 +373,34 @@
               <h1 id="library-heading">Library</h1>
               <p class="view-sub">Downloaded videos live here. Play them any time, even without a connection.</p>
             </div>
-            <button class="btn btn-secondary" type="button" data-action="open-folder">
-              <svg class="icon"><use href="#i-folder"></use></svg>Open folder
-            </button>
+            <div class="library-head-actions">
+              <button class="btn btn-primary" type="button" data-action="add-local-video">
+                <svg class="icon"><use href="#i-file-plus"></use></svg>Add video
+              </button>
+              <button class="btn btn-secondary" type="button" data-action="open-folder">
+                <svg class="icon"><use href="#i-folder"></use></svg>Open folder
+              </button>
+            </div>
           </header>
+          <div class="library-toolbar" id="library-toolbar">
+            <div class="add-field library-search">
+              <span class="add-icon" aria-hidden="true"><svg class="icon"><use href="#i-search"></use></svg></span>
+              <input id="library-search" type="search" placeholder="Search your Library…" aria-label="Search your Library" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="catalog-tabs library-filter" id="library-filter" role="group" aria-label="Filter Library">
+              <button class="catalog-tab is-active" type="button" data-action="library-filter" data-filter="all" aria-pressed="true">All</button>
+              <button class="catalog-tab" type="button" data-action="library-filter" data-filter="movie" aria-pressed="false">Movies</button>
+              <button class="catalog-tab" type="button" data-action="library-filter" data-filter="series" aria-pressed="false">Series</button>
+            </div>
+            <label class="library-sort">
+              <span>Sort</span>
+              <select class="settings-select" id="library-sort" aria-label="Sort Library">
+                <option value="recent">Recently added</option>
+                <option value="title">Title A–Z</option>
+                <option value="size">Largest first</option>
+              </select>
+            </label>
+          </div>
           <div id="library-body"></div>
         </section>
 
@@ -363,8 +418,17 @@
                 <strong id="local-loader-title">Opening video…</strong>
                 <span id="local-loader-sub">Loading from your disk.</span>
               </div>
+              <div class="next-up hidden" id="local-next-up"></div>
             </div>
             <div class="subtitle-bar">
+              <div class="subtitle-group audio-group hidden" id="local-audio-group">
+                <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-volume"></use></svg>
+                <label class="subtitle-label" for="local-audio-select">Audio</label>
+                <span class="subtitle-field">
+                  <select class="subtitle-select audio-select" id="local-audio-select"></select>
+                  <svg class="icon subtitle-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                </span>
+              </div>
               <div class="subtitle-group subtitle-group-main">
                 <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-subtitles"></use></svg>
                 <label class="subtitle-label" for="local-subtitle-select">Subtitles</label>
@@ -378,6 +442,22 @@
                   <svg class="icon"><use href="#i-download"></use></svg>
                 </button>
               </div>
+              <div class="subtitle-group speed-group">
+                <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-speed"></use></svg>
+                <label class="subtitle-label" for="local-speed-select">Speed</label>
+                <span class="subtitle-field">
+                  <select class="subtitle-select speed-select" id="local-speed-select" title="Playback speed ([ / ])">
+                    <option value="0.5">0.5x</option>
+                    <option value="0.75">0.75x</option>
+                    <option value="1" selected>1x</option>
+                    <option value="1.25">1.25x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="1.75">1.75x</option>
+                    <option value="2">2x</option>
+                  </select>
+                  <svg class="icon subtitle-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                </span>
+              </div>
             </div>
           </div>
           <div class="watch-details">
@@ -388,6 +468,13 @@
               <p class="watch-meta" id="local-remaining">Time remaining unavailable</p>
             </div>
             <div class="watch-actions">
+              <button class="btn btn-secondary hidden" id="watch-next-button" type="button" data-action="next-episode" data-key="local">Next episode</button>
+              <button class="btn btn-secondary" id="local-pip-button" type="button" data-action="toggle-pip" data-target="local" title="Picture-in-Picture" aria-label="Picture-in-Picture" aria-pressed="false">
+                <svg class="icon"><use href="#i-pip"></use></svg><span id="local-pip-label">Picture in picture</span>
+              </button>
+              <button class="btn btn-secondary" type="button" data-action="restart-local">
+                <svg class="icon"><use href="#i-retry"></use></svg>Start over
+              </button>
               <button class="btn btn-secondary" type="button" data-action="open-folder">
                 <svg class="icon"><use href="#i-folder"></use></svg>Open folder
               </button>
@@ -438,7 +525,7 @@
                 </select>
               </div>
               <div class="settings-row">
-                <div class="settings-row-text"><strong>Preferred subtitle language</strong><span class="settings-detail">Used to pick the default online subtitle.</span></div>
+                <div class="settings-row-text"><strong>Preferred subtitle language</strong><span class="settings-detail">Used to pick the default local or online subtitle.</span></div>
                 <select class="settings-select" id="subtitle-language">
                   <option value="">System</option>
                   <option value="en">English</option>
@@ -481,6 +568,24 @@
                   <button class="btn btn-secondary btn-sm" type="button" data-action="subtitle-tweak" data-kind="sync" data-delta="0.5" aria-label="Subtitles later">+</button>
                 </div>
               </div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Subtitle size</strong><span class="settings-detail">Text size of the subtitle overlay.</span></div>
+                <select class="settings-select" id="subtitle-size">
+                  <option value="0.85">Small</option>
+                  <option value="1">Medium</option>
+                  <option value="1.2">Large</option>
+                  <option value="1.45">Extra large</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Subtitle background</strong><span class="settings-detail">Shading behind the subtitle text.</span></div>
+                <select class="settings-select" id="subtitle-background">
+                  <option value="0">None</option>
+                  <option value="0.35">Light</option>
+                  <option value="0.55">Medium</option>
+                  <option value="0.8">Strong</option>
+                </select>
+              </div>
             </section>
           </div>
           <div id="settings-body"></div>
@@ -491,6 +596,14 @@
 
   <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>
   <div id="modal-root"></div>
+
+  <div class="drop-overlay hidden" id="drop-overlay" aria-hidden="true">
+    <div class="drop-card">
+      <span class="drop-icon"><svg class="icon" aria-hidden="true"><use href="#i-file-plus"></use></svg></span>
+      <strong>Drop to add</strong>
+      <span class="drop-hint">Drop a .torrent file or a magnet link anywhere in the window.</span>
+    </div>
+  </div>
 
   <div class="boot" id="boot">
     <div class="boot-inner">

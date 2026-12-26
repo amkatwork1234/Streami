@@ -12,9 +12,10 @@ const REQUEST_TIMEOUT_MS = 20000
 const MAX_EPISODES = 100
 
 const LIST_QUERY = `
-query ($page: Int, $search: String, $sort: [MediaSort]) {
+query ($page: Int, $search: String, $sort: [MediaSort], $genre: String) {
   Page(page: $page, perPage: 40) {
-    media(type: ANIME, sort: $sort, search: $search, isAdult: false) {
+    pageInfo { hasNextPage }
+    media(type: ANIME, sort: $sort, search: $search, genre: $genre, isAdult: false) {
       id
       title { romaji english }
       startDate { year }
@@ -53,6 +54,13 @@ function normalizeTitle (value) {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
+}
+
+function requireGenre (value) {
+  const genre = String(value || '').trim().slice(0, 40)
+  if (!genre) return ''
+  if (!/^[a-z0-9 &+.-]+$/i.test(genre)) throw new Error('That genre is not valid.')
+  return genre
 }
 
 function titleOf (media) {
@@ -126,16 +134,28 @@ export function createAnimeService ({ fetchImpl = globalThis.fetch } = {}) {
     return request(url, { headers: { accept: 'application/json' } })
   }
 
-  async function listAnime ({ search = '', sort = 'popular' } = {}) {
+  async function listAnimePage ({ search = '', sort = 'popular', page = 1, genre = '' } = {}) {
     const text = String(search || '').trim().slice(0, 120)
+    const pageNumber = Math.max(1, Math.floor(Number(page) || 1))
     const variables = {
-      page: 1,
+      page: pageNumber,
       search: text || undefined,
+      genre: requireGenre(genre) || undefined,
       sort: [sort === 'score' ? 'SCORE_DESC' : 'POPULARITY_DESC']
     }
     const payload = await graphql(LIST_QUERY, variables)
     const media = Array.isArray(payload?.data?.Page?.media) ? payload.data.Page.media : []
-    return media.map(normalizeAnime).filter(Boolean)
+    const items = media.map(normalizeAnime).filter(Boolean)
+    return {
+      items,
+      hasMore: Boolean(payload?.data?.Page?.pageInfo?.hasNextPage),
+      page: pageNumber
+    }
+  }
+
+  async function listAnime (options = {}) {
+    const page = await listAnimePage(options)
+    return page.items
   }
 
   /** Best Cinemeta match for a title: exact name and year score highest. */
@@ -212,5 +232,5 @@ export function createAnimeService ({ fetchImpl = globalThis.fetch } = {}) {
     }
   }
 
-  return { listAnime, getAnimeMeta }
+  return { listAnime, listAnimePage, getAnimeMeta }
 }

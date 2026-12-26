@@ -13,6 +13,7 @@ const CINEMETA_BASE = 'https://v3-cinemeta.strem.io'
 const TORRENTIO_BASE = 'https://torrentio.strem.fun'
 const REQUEST_TIMEOUT_MS = 20000
 const MAX_OPTIONS = 300
+const CATALOG_PAGE_SIZE = 50
 
 const CATALOGS = {
   top: 'Popular',
@@ -139,12 +140,20 @@ export function createCatalogService ({ fetchImpl = globalThis.fetch } = {}) {
     return genre
   }
 
-  async function fetchCatalog (mediaType = 'movie', catalogId = 'top', genre = '') {
+  async function fetchCatalogPage (mediaType = 'movie', catalogId = 'top', genre = '', { skip = 0 } = {}) {
     const type = requireMediaType(mediaType)
     if (!Object.hasOwn(CATALOGS, catalogId)) throw new Error('That catalog does not exist.')
-    const payload = await fetchJson(catalogUrl(type, catalogId, { genre: requireGenre(genre) }))
+    const offset = Math.max(0, Math.floor(Number(skip) || 0))
+    const payload = await fetchJson(catalogUrl(type, catalogId, { genre: requireGenre(genre), skip: offset }))
     const metas = Array.isArray(payload?.metas) ? payload.metas : []
-    return metas.map(normalizeListMeta).filter(Boolean)
+    const items = metas.map(normalizeListMeta).filter(Boolean)
+    const hasMore = typeof payload?.hasMore === 'boolean' ? payload.hasMore : metas.length >= CATALOG_PAGE_SIZE
+    return { items, hasMore, nextSkip: offset + metas.length }
+  }
+
+  async function fetchCatalog (mediaType = 'movie', catalogId = 'top', genre = '', options = {}) {
+    const page = await fetchCatalogPage(mediaType, catalogId, genre, options)
+    return page.items
   }
 
   async function searchCatalog (mediaType, query, genre = '') {
@@ -236,5 +245,5 @@ export function createCatalogService ({ fetchImpl = globalThis.fetch } = {}) {
     return options
   }
 
-  return { getCatalogs, fetchCatalog, searchCatalog, fetchMeta, fetchStreams }
+  return { getCatalogs, fetchCatalog, fetchCatalogPage, searchCatalog, fetchMeta, fetchStreams }
 }

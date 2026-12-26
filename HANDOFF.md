@@ -159,13 +159,17 @@ copying the video stream untouched:
 - Rebuilt `release/Streami-1.0.0.AppImage` / `release/linux-unpacked/` (app now
   ~168 MB) and relaunched the app from the desktop entry.
 
-### Limitations
+### Limitations (as of 2026-12-18; some are now resolved)
 
-- HEVC video (e.g. the Mentalist files in `~/Videos`) still won't play in the
-  built-in player — video is copied, only audio is converted. Converting HEVC
-  to H.264 would need a full CPU-heavy video transcode.
-- Seeking while a stream is still being transcoded is limited to buffered data;
-  full seeking works after the Library cache file is complete.
+- ~~HEVC video (e.g. the Mentalist files in `~/Videos`) still won't play in the
+  built-in player — video is copied, only audio is converted.~~ Resolved:
+  HEVC and other unsupported video codecs are now converted to H.264 720p
+  (`UNSUPPORTED_VIDEO_CODECS`, `libx264`), and MSE seeking restarts the
+  conversion at the requested position.
+- ~~Seeking while a stream is still being transcoded is limited to buffered
+  data; full seeking works after the Library cache file is complete.~~
+  Resolved for MSE playback (Stream player and Library Watch); the raw
+  transcode HTTP route still has no range support.
 - Only `linux-x64` ffmpeg is vendored. Other platforms fall back to `ffmpeg` on
   `PATH`.
 
@@ -194,7 +198,9 @@ Verification:
 - Add `desktopName` to `package.json` and `linux.syncDesktopName: true` so GNOME
   associates the window with the `.desktop` entry (electron-builder hint).
 - Consider an AppArmor profile to drop `--no-sandbox`.
-- Loading screen has no timeout: a torrent with no seeders spins forever on
-  "Looking for peers…". Could add an error after N seconds with 0 peers.
+- ~~Loading screen has no timeout: a torrent with no seeders spins forever on
+  "Looking for peers…". Could add an error after N seconds with 0 peers.~~
+  Resolved: `metadataTimeoutMs` (45 s) marks a session as errored when no
+  peers send metadata; late metadata still recovers the session.
 - Stream-only sessions are not persisted in `state.json` (only downloads and
   library), so an in-progress stream-only magnet disappears on restart.
