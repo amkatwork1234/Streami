@@ -3,3 +3,5 @@ release/
 *.log
 .DS_Store
 .freebuff/
+src-tauri/target/
+src-tauri/gen/
