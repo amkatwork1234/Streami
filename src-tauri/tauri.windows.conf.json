@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "../vendor/ffmpeg/win32-x64/ffmpeg.exe": "vendor/ffmpeg/win32-x64/ffmpeg.exe",
+      "../vendor/ffmpeg/win32-x64/LICENSE": "vendor/ffmpeg/win32-x64/LICENSE"
+    }
+  }
+}

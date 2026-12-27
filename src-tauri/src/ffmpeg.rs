@@ -82,6 +82,7 @@ pub fn resolve_ffmpeg_path(resource_dir: Option<&Path>) -> Option<PathBuf> {
   }
   if let Some(resources) = resource_dir {
     candidates.push(resources.join("vendor").join("ffmpeg").join(&dir).join(exe));
+    candidates.push(resources.join("vendor").join("ffmpeg").join(exe));
   }
   candidates.push(
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -303,13 +304,14 @@ pub fn needs_video_transcode(probe: Option<&Probe>, file_name: &str) -> bool {
 }
 
 pub fn needs_audio_conversion(probe: Option<&Probe>, file_name: &str) -> bool {
+  let extension = extension_of(file_name);
+  let direct_extension = matches!(extension.as_str(), "mp4" | "m4v" | "webm");
   let Some(probe) = probe else {
-    return true;
+    return !direct_extension;
   };
   let Some(audio_codec) = probe.audio_codec.as_deref() else {
-    return true;
+    return !direct_extension;
   };
-  let extension = extension_of(file_name);
   if extension == "webm" {
     return !matches!(audio_codec, "opus" | "vorbis");
   }

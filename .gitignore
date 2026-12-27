@@ -4,4 +4,4 @@ release/
 .DS_Store
 .freebuff/
 src-tauri/target/
-src-tauri/gen/
+src-tauri/gen/schemas/

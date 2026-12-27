@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail};
+use regex::Regex;
 use chrono::{Duration as ChronoDuration, Utc};
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
@@ -52,6 +53,7 @@ pub struct AddMagnetOptions {
 #[serde(rename_all = "camelCase")]
 pub struct StreamOptions {
   pub audio_index: Option<usize>,
+  pub force_transcode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +83,10 @@ pub struct AppState {
   pub state: Mutex<PersistedState>,
   pub settings: Mutex<AppSettings>,
   pub save_lock: Mutex<()>,
+  pub online_subtitles: Mutex<HashMap<String, Vec<crate::subtitles::OnlineSubtitle>>>,
+  pub subtitle_cache: Mutex<HashMap<String, String>>,
+  pub sidecar_subtitles: Mutex<HashMap<String, Vec<PathBuf>>>,
+  pub transcode_jobs: Mutex<HashSet<PathBuf>>,
   pub download_lock: AsyncMutex<()>,
   pub finalizing: Mutex<HashSet<String>>,
   pub token: String,
@@ -92,8 +98,19 @@ pub struct AppState {
   pub app_version: String,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn is_transcode_cache_name(name: &str, prefix: &str) -> bool {
+  static RE: OnceLock<Regex> = OnceLock::new();
+  let Some(rest) = name.strip_prefix(prefix) else {
+    return false;
+  };
+  let re = RE.get_or_init(|| {
+    Regex::new(r"^(?:-video)?(?:-a\d+)?(?:-\d+-\d+)?\.mp4(?:\.\d+\.\d+\.tmp)?$").unwrap()
+  });
+  re.is_match(rest)
 }
 
 fn files_meta_for(handle: &Arc<ManagedTorrent>, download_dir: &Path, indices: &[usize]) -> Vec<FileMeta> {
@@ -162,6 +179,10 @@ impl AppState {
       state: Mutex::new(persisted),
       settings: Mutex::new(settings),
       save_lock: Mutex::new(()),
+      online_subtitles: Mutex::new(HashMap::new()),
+      subtitle_cache: Mutex::new(HashMap::new()),
+      sidecar_subtitles: Mutex::new(HashMap::new()),
+      transcode_jobs: Mutex::new(HashSet::new()),
       download_lock: AsyncMutex::new(()),
       finalizing: Mutex::new(HashSet::new()),
       token,
@@ -192,6 +213,14 @@ impl AppState {
   pub fn settings_json(&self) -> Value {
     serde_json::to_value(lock(&self.settings).clone())
       .unwrap_or_else(|_| json!({ "closeToTray": false, "maxActiveDownloads": 2 }))
+  }
+
+  pub fn close_to_tray_enabled(&self) -> bool {
+    lock(&self.settings).close_to_tray
+  }
+
+  pub fn window_bounds(&self) -> Option<Value> {
+    lock(&self.settings).window_bounds.clone()
   }
 
   pub fn update_settings(&self, patch: &Value) -> Value {
@@ -270,6 +299,31 @@ impl AppState {
     Ok(json!({ "savedTitles": saved_titles }))
   }
 
+  pub(crate) fn transcode_cache_path(
+    &self,
+    entry: &LibraryEntry,
+    video: bool,
+    audio_index: usize,
+    size: u64,
+    mtime_ms: u128,
+  ) -> PathBuf {
+    let hash: String = entry
+      .info_hash
+      .chars()
+      .filter(|character| character.is_ascii_alphanumeric())
+      .collect();
+    let video_suffix = if video { "-video" } else { "" };
+    let audio_suffix = if audio_index > 0 {
+      format!("-a{audio_index}")
+    } else {
+      String::new()
+    };
+    self.data_dir.join("transcodes").join(format!(
+      "{hash}-{}{video_suffix}{audio_suffix}-{size}-{mtime_ms}.mp4",
+      entry.file_index
+    ))
+  }
+
   pub async fn get_cache_info(&self) -> Value {
     let (files, bytes) = library::directory_stats(&self.data_dir.join("transcodes"));
     let probe_entries = self.probes.lock().await.len();
@@ -320,9 +374,13 @@ impl AppState {
     }
     if clear_transcode {
       if let Ok(entries) = std::fs::read_dir(self.data_dir.join("transcodes")) {
+        let jobs = lock(&self.transcode_jobs);
         for item in entries.flatten() {
           let name = item.file_name().to_string_lossy().to_string();
           if name.ends_with(".tmp") {
+            continue;
+          }
+          if jobs.contains(&item.path()) {
             continue;
           }
           if item.path().is_file() {
@@ -330,9 +388,11 @@ impl AppState {
           }
         }
       }
+      lock(&self.subtitle_cache).clear();
     }
     if clear_probe {
       self.probes.lock().await.clear();
+      lock(&self.online_subtitles).clear();
       let _ = std::fs::remove_file(self.data_dir.join("probe-cache.json"));
     }
     if clear_stream {
@@ -586,8 +646,18 @@ impl AppState {
     let probe = self
       .probe_media(&original_url, &probe_key, Duration::from_secs(5))
       .await;
-    let video_transcode = ffmpeg::needs_video_transcode(probe.as_ref(), &file_name);
+    let force_transcode = options
+      .as_ref()
+      .and_then(|value| value.force_transcode)
+      .unwrap_or(false);
+    if force_transcode && self.ffmpeg.is_none() {
+      #[cfg(not(target_os = "android"))]
+      bail!("This video needs ffmpeg to play in Streami.");
+    }
+    let video_transcode = ffmpeg::needs_video_transcode(probe.as_ref(), &file_name)
+      || (force_transcode && probe.is_none());
     if video_transcode && self.ffmpeg.is_none() {
+      #[cfg(not(target_os = "android"))]
       bail!("This video needs ffmpeg to play in Streami.");
     }
     let audios = probe
@@ -602,9 +672,11 @@ impl AppState {
     };
     let force_audio_transcode = audio_index > 0;
     if force_audio_transcode && self.ffmpeg.is_none() {
+      #[cfg(not(target_os = "android"))]
       bail!("This audio track needs ffmpeg to play in Streami.");
     }
-    let transcode = (ffmpeg::needs_audio_conversion(probe.as_ref(), &file_name)
+    let transcode = (force_transcode
+      || ffmpeg::needs_audio_conversion(probe.as_ref(), &file_name)
       || video_transcode
       || force_audio_transcode)
       && self.ffmpeg.is_some();
@@ -818,6 +890,14 @@ impl AppState {
           .join("torrents")
           .join(format!("{info_hash}.torrent")),
       );
+    }
+    let sidecars = lock(&self.sidecar_subtitles)
+      .remove(info_hash)
+      .unwrap_or_default();
+    if !has_library {
+      for sidecar in sidecars {
+        let _ = std::fs::remove_file(sidecar);
+      }
     }
     self.emit_snapshot();
     self.pump_downloads_locked().await;
@@ -1427,6 +1507,19 @@ impl AppState {
                   .and_then(|value| value.to_str())
                   .unwrap_or_default()
                   .to_string();
+                let renamed = crate::subtitles::rename_sidecar_files(&absolute_path, &final_path);
+                if !renamed.is_empty() {
+                  let mut sidecars = lock(&self.sidecar_subtitles);
+                  if let Some(paths) = sidecars.get_mut(info_hash) {
+                    for path in paths.iter_mut() {
+                      for (old, new) in &renamed {
+                        if path == old {
+                          *path = new.clone();
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -1557,8 +1650,7 @@ impl AppState {
         }
       }
     }
-    let client = reqwest::Client::builder()
-      .timeout(Duration::from_secs(15))
+    let client = crate::http::client_builder(Duration::from_secs(15))
       .build()
       .ok()?;
     let response = client
@@ -1649,6 +1741,7 @@ impl AppState {
     };
     let force_audio_transcode = audio_index > 0;
     if force_audio_transcode && self.ffmpeg.is_none() {
+      #[cfg(not(target_os = "android"))]
       bail!("This audio track needs ffmpeg to play in Streami.");
     }
     let transcode = self.ffmpeg.is_some()
@@ -1806,12 +1899,32 @@ impl AppState {
     }
     lock(&self.progress).remove(&format!("{}:{}", entry.info_hash, entry.file_index));
     if let Ok(entries) = std::fs::read_dir(self.data_dir.join("transcodes")) {
-      let prefix = format!("{}-{}", entry.info_hash, entry.file_index);
+      let hash: String = entry
+        .info_hash
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect();
+      let prefix = format!("{hash}-{}", entry.file_index);
       for item in entries.flatten() {
         let name = item.file_name().to_string_lossy().to_string();
-        if name.starts_with(&prefix) {
+        if is_transcode_cache_name(&name, &prefix) {
           let _ = std::fs::remove_file(item.path());
         }
+      }
+    }
+    if !is_local {
+      crate::subtitles::delete_sidecar_subtitles(&absolute_path);
+    }
+    {
+      let prefix = format!("{}:", absolute_path.to_string_lossy());
+      lock(&self.subtitle_cache).retain(|key, _| !key.starts_with(&prefix));
+    }
+    {
+      let old_base = absolute_path.with_extension("").to_string_lossy().to_string();
+      let old_prefix = format!("{old_base}.");
+      let mut sidecars = lock(&self.sidecar_subtitles);
+      for paths in sidecars.values_mut() {
+        paths.retain(|path| !path.to_string_lossy().starts_with(&old_prefix));
       }
     }
     {

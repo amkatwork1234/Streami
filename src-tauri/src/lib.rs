@@ -1,17 +1,23 @@
 pub mod anime;
 pub mod catalog;
+pub mod desktop;
 pub mod ffmpeg;
+pub mod http;
 pub mod library;
 pub mod media;
+pub mod player;
 pub mod state;
+pub mod subtitles;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::webview::PageLoadEvent;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::state::{
@@ -314,24 +320,37 @@ fn set_playback_progress(
 
 #[tauri::command]
 fn set_fullscreen(window: WebviewWindow, value: bool) -> Result<(), String> {
+  #[cfg(desktop)]
   window.set_fullscreen(value).map_err(|error| error.to_string())?;
+  #[cfg(not(desktop))]
+  let _ = (&window, value);
   let _ = window.emit("window:fullscreen", value);
   Ok(())
 }
 
 #[tauri::command]
 fn window_minimize(window: WebviewWindow) -> Result<(), String> {
-  window.minimize().map_err(|error| error.to_string())
+  #[cfg(desktop)]
+  window.minimize().map_err(|error| error.to_string())?;
+  #[cfg(not(desktop))]
+  let _ = window;
+  Ok(())
 }
 
 #[tauri::command]
 fn window_toggle_maximize(window: WebviewWindow) -> Result<(), String> {
-  let maximized = window.is_maximized().map_err(|error| error.to_string())?;
-  if maximized {
-    window.unmaximize().map_err(|error| error.to_string())
-  } else {
-    window.maximize().map_err(|error| error.to_string())
+  #[cfg(desktop)]
+  {
+    let maximized = window.is_maximized().map_err(|error| error.to_string())?;
+    if maximized {
+      window.unmaximize().map_err(|error| error.to_string())?;
+    } else {
+      window.maximize().map_err(|error| error.to_string())?;
+    }
   }
+  #[cfg(not(desktop))]
+  let _ = window;
+  Ok(())
 }
 
 #[tauri::command]
@@ -391,27 +410,231 @@ async fn anime_meta(id: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn list_subtitles(
+  state: State<'_, Arc<AppState>>,
+  target: Value,
+) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .list_subtitles(&target)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn search_online_subtitles(
+  state: State<'_, Arc<AppState>>,
+  target: Value,
+  options: Option<subtitles::OnlineSubtitleOptions>,
+) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .search_online_subtitles(&target, &options.unwrap_or_default())
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn load_subtitle(
+  state: State<'_, Arc<AppState>>,
+  target: Value,
+  subtitle_id: String,
+) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .load_subtitle(&target, &subtitle_id)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn download_with_subtitle(
+  state: State<'_, Arc<AppState>>,
+  target: Value,
+  payload: Value,
+) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .download_with_subtitle(&target, &payload)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn open_subtitle_file(
+  app: AppHandle,
+  state: State<'_, Arc<AppState>>,
+) -> Result<Value, String> {
+  let (sender, receiver) = tokio::sync::oneshot::channel();
+  app
+    .dialog()
+    .file()
+    .set_title("Open a subtitle file")
+    .add_filter("Subtitle files", &["srt", "vtt", "ass", "ssa"])
+    .pick_file(move |file_path| {
+      let _ = sender.send(file_path);
+    });
+  let Some(file_path) = receiver.await.map_err(|error| error.to_string())? else {
+    return Ok(json!({ "canceled": true }));
+  };
+  let path = file_path.into_path().map_err(|error| error.to_string())?;
+  let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+  if !metadata.is_file() {
+    return Err("That is not a file.".to_string());
+  }
+  if metadata.len() > 10 * 1024 * 1024 {
+    return Err("That subtitle file is too large.".to_string());
+  }
+  let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+  let state = state.inner().clone();
+  let subtitle = state
+    .subtitle_from_file(&path, bytes)
+    .await
+    .map_err(|error| error.to_string())?;
+  let mut result = subtitle;
+  if let Some(object) = result.as_object_mut() {
+    object.insert("canceled".to_string(), json!(false));
+  }
+  Ok(result)
+}
+
+#[tauri::command]
+async fn save_subtitle_file(app: AppHandle, payload: Value) -> Result<Value, String> {
+  let text = payload.get("vtt").and_then(Value::as_str).unwrap_or("");
+  if text.is_empty() {
+    return Err("There is no subtitle to save.".to_string());
+  }
+  if text.len() > 30 * 1024 * 1024 {
+    return Err("That subtitle is too large to save.".to_string());
+  }
+  let raw_name = payload
+    .get("name")
+    .and_then(Value::as_str)
+    .filter(|value| !value.is_empty())
+    .unwrap_or("subtitle.vtt");
+  let safe_name = Path::new(raw_name)
+    .file_name()
+    .and_then(|value| value.to_str())
+    .filter(|value| !value.is_empty())
+    .unwrap_or("subtitle.vtt");
+  let default_name = if safe_name.ends_with(".vtt") {
+    safe_name.to_string()
+  } else {
+    format!("{safe_name}.vtt")
+  };
+  let (sender, receiver) = tokio::sync::oneshot::channel();
+  app
+    .dialog()
+    .file()
+    .set_title("Save subtitle")
+    .set_file_name(default_name)
+    .add_filter("WebVTT subtitle", &["vtt"])
+    .save_file(move |file_path| {
+      let _ = sender.send(file_path);
+    });
+  let Some(file_path) = receiver.await.map_err(|error| error.to_string())? else {
+    return Ok(json!({ "canceled": true }));
+  };
+  let path = file_path.into_path().map_err(|error| error.to_string())?;
+  std::fs::write(&path, text.as_bytes())
+    .map_err(|error| format!("Could not save the subtitle: {error}"))?;
+  Ok(json!({
+    "canceled": false,
+    "filePath": path.to_string_lossy(),
+  }))
+}
+
+#[tauri::command]
 fn get_app_settings(state: State<'_, Arc<AppState>>) -> Value {
   state.settings_json()
 }
 
 #[tauri::command]
-async fn set_app_settings(state: State<'_, Arc<AppState>>, patch: Value) -> Result<Value, String> {
+async fn set_app_settings(
+  app: AppHandle,
+  state: State<'_, Arc<AppState>>,
+  desktop_state: State<'_, Arc<desktop::DesktopState>>,
+  patch: Value,
+) -> Result<Value, String> {
   let state = state.inner().clone();
+  let desktop_state = desktop_state.inner().clone();
+  let mut patch = patch;
+  if let Some(wanted) = patch.get("closeToTray").and_then(Value::as_bool) {
+    if wanted {
+      if !desktop::update_tray(&app, &desktop_state, true) {
+        if let Some(object) = patch.as_object_mut() {
+          object.insert("closeToTray".to_string(), json!(false));
+        }
+      }
+    } else {
+      desktop::update_tray(&app, &desktop_state, false);
+    }
+  }
   let settings = state.update_settings(&patch);
   state.pump_downloads().await;
   Ok(settings)
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  tauri::Builder::default()
+  let builder = tauri::Builder::default()
     .plugin(tauri_plugin_dialog::init())
+    .plugin(player::init())
+    .on_page_load(|webview, payload| {
+      if webview.label() == "main" {
+        if let Some(queue) = webview.try_state::<Arc<desktop::MagnetQueue>>() {
+          queue.set_renderer_ready(matches!(payload.event(), PageLoadEvent::Finished));
+        }
+      }
+    })
     .setup(|app| {
       let app_handle = app.handle().clone();
+      #[cfg(target_os = "android")]
+      if let Some(window) = app.get_webview_window("main") {
+        let _ = window.with_webview(|webview| {
+          webview.jni_handle().exec(|env, activity, _webview| {
+            let raw_env = env.get_raw() as *mut jni::sys::JNIEnv;
+            let raw_activity = activity.as_raw() as jni::sys::jobject;
+            let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
+            let outcome = unowned.with_env_no_catch(|env| {
+              let context = unsafe { jni::objects::JObject::from_raw(env, raw_activity) };
+              rustls_platform_verifier::android::init_with_env(env, context)
+            });
+            if let jni::Outcome::Err(error) = outcome.into_outcome() {
+              eprintln!("[streami] rustls platform verifier init failed: {error}");
+            }
+          });
+        });
+      }
       let data_dir = resolve_data_dir(&app_handle)?;
       let download_dir = resolve_download_dir(&app_handle, &data_dir)?;
+      let initial_magnets = desktop::collect_magnet_urls(std::env::args());
+
+      let queue = Arc::new(desktop::MagnetQueue::new());
+      queue.attach(app_handle.clone());
+      app.manage(queue.clone());
+
+      let listener_queue = queue.clone();
+      let listener_handle = app_handle.clone();
+      let instance_lock = match desktop::acquire_instance(&data_dir, &initial_magnets, move |magnets| {
+        for magnet in &magnets {
+          listener_queue.queue(magnet);
+        }
+        desktop::show_main_window(&listener_handle);
+      })? {
+        desktop::InstanceAcquisition::Primary(lock) => lock,
+        desktop::InstanceAcquisition::Secondary => {
+          app_handle.exit(0);
+          return Ok(());
+        }
+      };
+      app.manage(instance_lock);
+
       std::fs::create_dir_all(&data_dir)?;
       std::fs::create_dir_all(&download_dir)?;
+
+      let desktop_state = Arc::new(desktop::DesktopState::new());
+      app.manage(desktop_state.clone());
 
       let token = uuid::Uuid::new_v4().simple().to_string();
       let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -421,7 +644,7 @@ pub fn run() {
       let resource_dir = app.path().resource_dir().ok();
       let ffmpeg = ffmpeg::resolve_ffmpeg_path(resource_dir.as_deref());
       let state = Arc::new(AppState::new(
-        Some(app_handle),
+        Some(app_handle.clone()),
         data_dir,
         download_dir,
         token,
@@ -429,6 +652,47 @@ pub fn run() {
         ffmpeg,
       ));
       app.manage(state.clone());
+
+      desktop::register_protocol();
+      let wants_tray = state.close_to_tray_enabled();
+      if wants_tray && !desktop::update_tray(&app_handle, &desktop_state, true) {
+        state.update_settings(&json!({ "closeToTray": false }));
+      }
+
+      if let Some(window) = app.get_webview_window("main") {
+        desktop::apply_window_bounds(&window, &state);
+        let bounds_generation = Arc::new(AtomicU64::new(0));
+        let event_window = window.clone();
+        let event_state = state.clone();
+        let event_desktop = desktop_state.clone();
+        let event_generation = bounds_generation.clone();
+        window.on_window_event(move |event| match event {
+          WindowEvent::CloseRequested { api, .. } => {
+            desktop::persist_window_bounds(&event_window, &event_state);
+            if !event_desktop.quitting.load(Ordering::SeqCst)
+              && event_state.close_to_tray_enabled()
+              && event_desktop.tray_available.load(Ordering::SeqCst)
+            {
+              api.prevent_close();
+              let _ = event_window.hide();
+            }
+          }
+          WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+            desktop::schedule_persist_window_bounds(
+              event_window.clone(),
+              event_state.clone(),
+              event_generation.clone(),
+            );
+          }
+          _ => {}
+        });
+        let _ = window.show();
+        let _ = window.set_focus();
+      }
+
+      for magnet in &initial_magnets {
+        queue.queue(magnet);
+      }
 
       let router = media::router(state.clone());
       tauri::async_runtime::spawn(async move {
@@ -500,6 +764,12 @@ pub fn run() {
       window_minimize,
       window_toggle_maximize,
       window_close,
+      list_subtitles,
+      search_online_subtitles,
+      load_subtitle,
+      download_with_subtitle,
+      open_subtitle_file,
+      save_subtitle_file,
       get_app_settings,
       set_app_settings,
       catalog_list_page,
@@ -510,7 +780,23 @@ pub fn run() {
       anime_list_page,
       anime_list,
       anime_meta,
-    ])
-    .run(tauri::generate_context!())
+    ]);
+
+  let app = builder
+    .build(tauri::generate_context!())
     .expect("error while running Streami");
+  app.run(|_app_handle, event| match event {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    tauri::RunEvent::Opened { urls } => {
+      if let Some(queue) = _app_handle.try_state::<Arc<desktop::MagnetQueue>>() {
+        for url in urls {
+          queue.queue(url.as_str());
+        }
+      }
+      desktop::show_main_window(_app_handle);
+    }
+    #[cfg(target_os = "macos")]
+    tauri::RunEvent::Reopen { .. } => desktop::show_main_window(_app_handle),
+    _ => {}
+  });
 }

@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "targets": [
+      "dmg"
+    ],
+    "resources": {
+      "../vendor/ffmpeg/darwin-*/ffmpeg": "vendor/ffmpeg/",
+      "../vendor/ffmpeg/darwin-*/LICENSE": "vendor/ffmpeg/"
+    }
+  }
+}

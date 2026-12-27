@@ -12,6 +12,7 @@
       {
         "label": "main",
         "title": "Streami",
+        "visible": false,
         "width": 1280,
         "height": 800,
         "minWidth": 960,
@@ -22,9 +23,31 @@
       "csp": null
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "magnet"
+        ]
+      }
+    }
+  },
   "bundle": {
-    "active": false,
+    "active": true,
     "targets": "all",
-    "icon": ["../assets/icon.png"]
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "Streami",
+    "copyright": "Copyright © 2026 Streami",
+    "category": "Video",
+    "shortDescription": "Stream torrent videos and save them to watch later.",
+    "longDescription": "Streami streams torrent video in the app and saves chosen files to a Library for later viewing. It runs entirely on your machine with no accounts, no backend and no telemetry.",
+    "license": "MIT",
+    "licenseFile": "../LICENSE"
   }
 }

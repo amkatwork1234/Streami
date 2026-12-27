@@ -14,7 +14,7 @@
   if (!invokeRaw) return
 
   const userAgent = navigator.userAgent || ''
-  const platform = /Windows/i.test(userAgent) ? 'win32' : /Mac/i.test(userAgent) ? 'darwin' : 'linux'
+  const platform = /Android/i.test(userAgent) ? 'android' : /Windows/i.test(userAgent) ? 'win32' : /Mac/i.test(userAgent) ? 'darwin' : 'linux'
 
   function normalizeError (error) {
     if (typeof error === 'string') return error
@@ -29,10 +29,6 @@
     } catch (error) {
       return { ok: false, error: normalizeError(error) }
     }
-  }
-
-  function unavailable () {
-    return Promise.resolve({ ok: false, error: 'Not available in this build yet.' })
   }
 
   function toBase64 (buffer) {
@@ -74,8 +70,45 @@
     }
   }
 
+  const androidPlayerListeners = new Set()
+  window.__streamiAndroidPlayerEvent = (payload) => {
+    for (const listener of androidPlayerListeners) {
+      try {
+        listener(payload)
+      } catch {}
+    }
+  }
+
+  const androidPlayer = {
+    available: platform === 'android',
+    load: (options) => call('plugin:streami-player|load', { options: options || {} }),
+    play: () => call('plugin:streami-player|play'),
+    pause: () => call('plugin:streami-player|pause'),
+    seek: (position) => call('plugin:streami-player|seek', { position }),
+    setSpeed: (speed) => call('plugin:streami-player|set_speed', { speed }),
+    stop: () => call('plugin:streami-player|stop'),
+    setRect: (x, y, width, height, dpr) => call('plugin:streami-player|set_rect', {
+      x,
+      y,
+      width,
+      height,
+      dpr
+    }),
+    setFullscreen: (fullscreen) => call('plugin:streami-player|set_fullscreen', {
+      fullscreen: Boolean(fullscreen)
+    }),
+    selectAudio: (index) => call('plugin:streami-player|select_audio', { index }),
+    selectSubtitle: (index) => call('plugin:streami-player|select_subtitle', { index }),
+    onEvent: (callback) => {
+      if (typeof callback !== 'function') return () => {}
+      androidPlayerListeners.add(callback)
+      return () => androidPlayerListeners.delete(callback)
+    }
+  }
+
   window.streami = {
     platform,
+    androidPlayer,
     getState: () => call('get_state'),
     openDownloadsFolder: () => call('open_downloads_folder'),
     openDataFolder: () => call('open_data_folder'),
@@ -96,12 +129,18 @@
     removeTorrent: (infoHash) => call('remove_torrent', { infoHash }),
     deleteLibraryItem: (id) => call('delete_library_item', { id }),
     showLibraryItemInFolder: (id) => call('show_library_item_in_folder', { id }),
-    listSubtitles: unavailable,
-    searchOnlineSubtitles: unavailable,
-    loadSubtitle: unavailable,
-    downloadWithSubtitle: unavailable,
-    openSubtitleFile: unavailable,
-    saveSubtitleFile: unavailable,
+    listSubtitles: (target) => call('list_subtitles', { target }),
+    searchOnlineSubtitles: (target, options) => call('search_online_subtitles', {
+      target,
+      options: options || null
+    }),
+    loadSubtitle: (target, subtitleId) => call('load_subtitle', { target, subtitleId }),
+    downloadWithSubtitle: (target, payload) => call('download_with_subtitle', {
+      target,
+      payload: payload || {}
+    }),
+    openSubtitleFile: () => call('open_subtitle_file'),
+    saveSubtitleFile: (payload) => call('save_subtitle_file', { payload: payload || {} }),
     setFullscreen: (value) => call('set_fullscreen', { value: Boolean(value) }),
     getAppSettings: () => call('get_app_settings'),
     setAppSettings: (patch) => call('set_app_settings', { patch }),

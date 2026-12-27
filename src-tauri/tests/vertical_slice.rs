@@ -114,6 +114,17 @@ async fn add_seed_torrent(
   Ok(())
 }
 
+#[test]
+fn failed_probe_assumes_direct_play_for_mp4_and_webm() {
+  assert!(!ffmpeg::needs_audio_conversion(None, "movie.mp4"));
+  assert!(!ffmpeg::needs_audio_conversion(None, "movie.m4v"));
+  assert!(!ffmpeg::needs_audio_conversion(None, "movie.webm"));
+  assert!(ffmpeg::needs_audio_conversion(None, "movie.mkv"));
+  assert!(ffmpeg::needs_audio_conversion(None, "movie.avi"));
+  assert!(!ffmpeg::needs_local_transcode(None, "movie.mp4"));
+  assert!(ffmpeg::needs_local_transcode(None, "movie.mkv"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vertical_slice_add_magnet_stream_probe_transcode() -> anyhow::Result<()> {
   let root = std::env::temp_dir().join(format!("streami-rust-test-{}", Uuid::new_v4()));

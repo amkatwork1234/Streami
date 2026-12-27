@@ -209,6 +209,14 @@ body[data-platform="darwin"] .window-controls {
   display: none;
 }
 
+body[data-platform="android"] .window-controls,
+body[data-platform="android"] [data-action="open-folder"],
+body[data-platform="android"] [data-action="open-data-folder"],
+body[data-platform="android"] [data-action="show-in-folder"],
+body[data-platform="android"] .shortcut {
+  display: none;
+}
+
 .window-btn {
   display: grid;
   place-items: center;
@@ -3523,3 +3531,5 @@ body.is-player-fullscreen .subtitle-bar {
   font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
+
+video.native-player-hidden { visibility: hidden; }

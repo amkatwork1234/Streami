@@ -61,8 +61,7 @@ fn anilist_api() -> String {
 fn client() -> &'static reqwest::Client {
   static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
   CLIENT.get_or_init(|| {
-    reqwest::Client::builder()
-      .timeout(Duration::from_secs(20))
+    crate::http::client_builder(Duration::from_secs(20))
       .build()
       .unwrap_or_else(|_| reqwest::Client::new())
   })

@@ -1,0 +1,16 @@
+{
+  "bundle": {
+    "targets": [
+      "appimage"
+    ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      }
+    },
+    "resources": {
+      "../vendor/ffmpeg/linux-x64/ffmpeg": "vendor/ffmpeg/linux-x64/ffmpeg",
+      "../vendor/ffmpeg/linux-x64/LICENSE": "vendor/ffmpeg/linux-x64/LICENSE"
+    }
+  }
+}

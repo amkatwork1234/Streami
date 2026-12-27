@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -10,7 +11,7 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use librqbit::ManagedTorrent;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -18,7 +19,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::ffmpeg;
 use crate::library;
-use crate::state::AppState;
+use crate::state::{lock, AppState};
 
 pub fn router(state: Arc<AppState>) -> Router {
   Router::new()
@@ -115,6 +116,19 @@ async fn handle_local(
     || force_audio_transcode;
   if needs_transcode {
     if let Some(ffmpeg_path) = state.ffmpeg.clone() {
+      let start = parse_start_offset(query.get("start").map(String::as_str));
+      let cache_target =
+        state.transcode_cache_path(&entry, video_transcode, audio_index, length, mtime_ms);
+      if start == 0.0 {
+        if let Ok(cached) = tokio::fs::metadata(&cache_target).await {
+          if cached.is_file() && cached.len() > 0 {
+            return serve_file(&cache_target, cached.len(), "video/mp4", &method, &headers).await;
+          }
+          if cached.is_file() {
+            let _ = tokio::fs::remove_file(&cache_target).await;
+          }
+        }
+      }
       if method == Method::HEAD {
         return Response::builder()
           .status(StatusCode::OK)
@@ -124,8 +138,21 @@ async fn handle_local(
           .body(Body::empty())
           .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "Could not build response"));
       }
-      let start = parse_start_offset(query.get("start").map(String::as_str));
-      return serve_transcode(&ffmpeg_path, &input, video_transcode, start, audio_index).await;
+      let cache = if start == 0.0 {
+        Some(cache_target)
+      } else {
+        None
+      };
+      return serve_local_transcode(
+        &state,
+        &ffmpeg_path,
+        &input,
+        video_transcode,
+        start,
+        audio_index,
+        cache,
+      )
+      .await;
     }
   }
   let content_type = ffmpeg::guess_mime(&entry.file_name);
@@ -359,6 +386,132 @@ async fn serve_transcode(
   start: f64,
   audio_index: usize,
 ) -> Response {
+  serve_transcode_with_cache(ffmpeg_path, input, video, start, audio_index, None).await
+}
+
+async fn serve_local_transcode(
+  state: &Arc<AppState>,
+  ffmpeg_path: &std::path::Path,
+  input: &str,
+  video: bool,
+  start: f64,
+  audio_index: usize,
+  cache_target: Option<PathBuf>,
+) -> Response {
+  serve_transcode_with_cache(
+    ffmpeg_path,
+    input,
+    video,
+    start,
+    audio_index,
+    cache_target.map(|target| (state.clone(), target)),
+  )
+  .await
+}
+
+struct TranscodeCache {
+  state: Arc<AppState>,
+  target: PathBuf,
+  temp: PathBuf,
+  file: tokio::fs::File,
+}
+
+fn temp_transcode_path(target: &std::path::Path) -> PathBuf {
+  let stamp = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|duration| duration.as_millis())
+    .unwrap_or(0);
+  let mut temp = target.as_os_str().to_os_string();
+  temp.push(format!(".{}.{}.tmp", std::process::id(), stamp));
+  PathBuf::from(temp)
+}
+
+async fn prepare_transcode_cache(
+  state: &Arc<AppState>,
+  target: PathBuf,
+  first: &[u8],
+) -> Option<TranscodeCache> {
+  {
+    let mut jobs = lock(&state.transcode_jobs);
+    if jobs.contains(&target) || target.exists() {
+      return None;
+    }
+    jobs.insert(target.clone());
+  }
+  let temp = temp_transcode_path(&target);
+  let mut file = match tokio::fs::File::create(&temp).await {
+    Ok(file) => file,
+    Err(error) => {
+      eprintln!("[streami] could not create transcode cache: {error}");
+      lock(&state.transcode_jobs).remove(&target);
+      return None;
+    }
+  };
+  if let Err(error) = file.write_all(first).await {
+    eprintln!("[streami] could not write transcode cache: {error}");
+    drop(file);
+    let _ = tokio::fs::remove_file(&temp).await;
+    lock(&state.transcode_jobs).remove(&target);
+    return None;
+  }
+  Some(TranscodeCache {
+    state: state.clone(),
+    target,
+    temp,
+    file,
+  })
+}
+
+async fn discard_transcode_cache(cache: Option<TranscodeCache>) {
+  let Some(TranscodeCache {
+    state,
+    target,
+    temp,
+    file,
+  }) = cache
+  else {
+    return;
+  };
+  drop(file);
+  let _ = tokio::fs::remove_file(&temp).await;
+  lock(&state.transcode_jobs).remove(&target);
+}
+
+async fn commit_transcode_cache(cache: Option<TranscodeCache>) {
+  let Some(TranscodeCache {
+    state,
+    target,
+    temp,
+    mut file,
+  }) = cache
+  else {
+    return;
+  };
+  let flush_ok = file.flush().await.is_ok();
+  drop(file);
+  let mut committed = false;
+  if flush_ok {
+    if let Some(parent) = target.parent() {
+      let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if tokio::fs::rename(&temp, &target).await.is_ok() {
+      committed = true;
+    }
+  }
+  if !committed {
+    let _ = tokio::fs::remove_file(&temp).await;
+  }
+  lock(&state.transcode_jobs).remove(&target);
+}
+
+async fn serve_transcode_with_cache(
+  ffmpeg_path: &std::path::Path,
+  input: &str,
+  video: bool,
+  start: f64,
+  audio_index: usize,
+  cache_spec: Option<(Arc<AppState>, PathBuf)>,
+) -> Response {
   let args = ffmpeg::transcode_args(input, video, start, audio_index);
 
   let mut command = Command::new(ffmpeg_path);
@@ -438,29 +591,66 @@ async fn serve_transcode(
     );
   }
 
+  let cache = match cache_spec {
+    Some((state, target)) => prepare_transcode_cache(&state, target, &first[..count]).await,
+    None => None,
+  };
   let first = Bytes::copy_from_slice(&first[..count]);
   let (sender, receiver) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
   tokio::spawn(async move {
+    let mut cache = cache;
     if sender.send(Ok(first)).await.is_err() {
       let _ = child.kill().await;
+      discard_transcode_cache(cache).await;
+      if let Some(task) = stderr_task {
+        let _ = task.await;
+      }
       return;
     }
     let mut buffer = vec![0u8; 64 * 1024];
+    let mut aborted = false;
     loop {
       match stdout.read(&mut buffer).await {
         Ok(0) => break,
         Ok(count) => {
-          if sender.send(Ok(Bytes::copy_from_slice(&buffer[..count]))).await.is_err() {
+          let mut cache_failed = false;
+          if let Some(cache_ref) = cache.as_mut() {
+            if cache_ref.file.write_all(&buffer[..count]).await.is_err() {
+              cache_failed = true;
+            }
+          }
+          if cache_failed {
+            discard_transcode_cache(cache.take()).await;
+          }
+          if sender
+            .send(Ok(Bytes::copy_from_slice(&buffer[..count])))
+            .await
+            .is_err()
+          {
+            aborted = true;
             break;
           }
         }
         Err(error) => {
           let _ = sender.send(Err(error)).await;
+          aborted = true;
           break;
         }
       }
     }
-    let _ = child.kill().await;
+    if aborted {
+      let _ = child.kill().await;
+      discard_transcode_cache(cache).await;
+    } else {
+      let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+      match status {
+        Ok(Ok(status)) if status.success() => commit_transcode_cache(cache).await,
+        _ => {
+          let _ = child.kill().await;
+          discard_transcode_cache(cache).await;
+        }
+      }
+    }
     if let Some(task) = stderr_task {
       let _ = task.await;
     }

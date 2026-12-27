@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context};
 use axum::body::Body;
@@ -605,16 +605,260 @@ async fn library_downloads_local_media_poster_and_progress() -> anyhow::Result<(
   assert!(head.to_ascii_lowercase().contains("content-type: video/mp4"));
   assert!(body.len() > 1000, "mkv transcode body too small: {}", body.len());
   assert_eq!(&body[4..8], b"ftyp", "transcoded local body is not an MP4");
+
+  let transcode_dir = env.data_dir.join("transcodes");
+  let cache_files = || -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(&transcode_dir)
+      .map(|entries| {
+        entries
+          .flatten()
+          .map(|entry| entry.path())
+          .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("mp4"))
+          .collect()
+      })
+      .unwrap_or_default()
+  };
+  let cached_files = cache_files();
+  assert_eq!(cached_files.len(), 1, "cache files: {cached_files:?}");
+  let cached_path = cached_files[0].clone();
+  assert_eq!(std::fs::read(&cached_path)?, body);
+  assert!(!std::fs::read_dir(&transcode_dir)?
+    .flatten()
+    .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")));
+  let info = env.state.get_cache_info().await;
+  assert_eq!(info["transcode"]["files"], 1);
+  assert!(info["transcode"]["bytes"].as_u64().unwrap_or(0) >= body.len() as u64);
+
+  let (head, cached_body) = http_request(env.media_port, mkv_path, "").await?;
+  assert!(head.starts_with("HTTP/1.1 200"), "cached head: {head}");
+  assert!(head.to_ascii_lowercase().contains("accept-ranges: bytes"));
+  assert_eq!(cached_body, body);
+  let (head, range_body) = http_request(env.media_port, mkv_path, "Range: bytes=0-99\r\n").await?;
+  assert!(head.starts_with("HTTP/1.1 206"), "cached range head: {head}");
+  assert!(head
+    .to_ascii_lowercase()
+    .contains(&format!("content-range: bytes 0-99/{}", body.len())));
+  assert_eq!(range_body, body[..100]);
+  let (head, _) = http_request_method(env.media_port, "HEAD", mkv_path, "").await?;
+  assert!(head.starts_with("HTTP/1.1 200"), "cached HEAD: {head}");
+  assert!(head
+    .to_ascii_lowercase()
+    .contains(&format!("content-length: {}", body.len())));
+
+  let original_mkv = std::fs::read(&local_mkv)?;
+  tokio::time::sleep(Duration::from_millis(20)).await;
+  std::fs::write(&local_mkv, &original_mkv)?;
+  let (head, refreshed_body) = http_request(env.media_port, mkv_path, "").await?;
+  assert!(head.starts_with("HTTP/1.1 200"), "refreshed head: {head}");
+  assert!(refreshed_body.len() > 1000);
+  let cached_files = cache_files();
+  assert_eq!(cached_files.len(), 2, "cache files: {cached_files:?}");
+  assert!(cached_files.iter().any(|path| path != &cached_path));
+
   let (head, body) = http_request(env.media_port, &format!("{mkv_path}?start=1"), "").await?;
   assert!(head.starts_with("HTTP/1.1 200"), "mkv seek head: {head}");
   assert!(body.len() > 1000, "mkv seek body too small: {}", body.len());
+  assert_eq!(cache_files().len(), 2);
+  assert!(!std::fs::read_dir(&transcode_dir)?
+    .flatten()
+    .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")));
+
   let (head, body) = http_request(env.media_port, &format!("{mkv_path}?audio=1"), "").await?;
   assert!(head.starts_with("HTTP/1.1 200"), "mkv audio head: {head}");
   assert!(body.len() > 1000, "mkv audio body too small: {}", body.len());
+  let cached_files = cache_files();
+  assert_eq!(cached_files.len(), 3, "cache files: {cached_files:?}");
+  assert!(cached_files
+    .iter()
+    .any(|path| path.file_name().and_then(|value| value.to_str()).unwrap_or("").contains("-a1-")));
+
   let deleted = env.state.delete_library_item(&mkv_id).await?;
   assert_eq!(deleted["deletedFile"], false);
   assert!(local_mkv.is_file());
+  assert!(cache_files().is_empty(), "cache files left: {:?}", cache_files());
   assert_eq!(env.state.snapshot()["library"].as_array().unwrap().len(), 1);
+
+  let local_mpeg4 = local_dir.join("Local.Video.Transcode.mkv");
+  run_ffmpeg(
+    &env.ffmpeg_path,
+    &[
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc=size=160x120:rate=24",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=44100",
+      "-t",
+      "2",
+      "-c:v",
+      "mpeg4",
+      "-c:a",
+      "ac3",
+      "-b:a",
+      "192k",
+      "-shortest",
+      local_mpeg4.to_str().unwrap(),
+    ],
+  )
+  .await?;
+  let added = env.state.add_local_video(local_mpeg4.to_str().unwrap())?;
+  let mpeg4_id = added["id"].as_str().unwrap().to_string();
+  let snapshot = env.state.snapshot();
+  let mpeg4_entry = snapshot["library"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|entry| entry["id"] == mpeg4_id)
+    .cloned()
+    .ok_or_else(|| anyhow!("mpeg4 entry missing"))?;
+  let mpeg4_url = mpeg4_entry["url"].as_str().unwrap();
+  let mpeg4_path = mpeg4_url
+    .strip_prefix(&format!("http://127.0.0.1:{}", env.media_port))
+    .ok_or_else(|| anyhow!("unexpected local url {mpeg4_url}"))?;
+  let (head, body) = http_request(env.media_port, mpeg4_path, "").await?;
+  assert!(head.starts_with("HTTP/1.1 200"), "mpeg4 head: {head}");
+  assert!(body.len() > 1000, "mpeg4 body too small: {}", body.len());
+  assert_eq!(&body[4..8], b"ftyp", "transcoded mpeg4 body is not an MP4");
+  let cached_files = cache_files();
+  assert_eq!(cached_files.len(), 1, "cache files: {cached_files:?}");
+  assert!(cached_files[0]
+    .file_name()
+    .and_then(|value| value.to_str())
+    .unwrap_or("")
+    .contains("-video-"));
+  let deleted = env.state.delete_library_item(&mpeg4_id).await?;
+  assert_eq!(deleted["deletedFile"], false);
+  assert!(local_mpeg4.is_file());
+  assert!(cache_files().is_empty(), "cache files left: {:?}", cache_files());
+
+  drop(env);
+  Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_transcode_cache_protects_active_jobs_and_discards_aborted() -> anyhow::Result<()> {
+  let env = TestEnv::new().await?;
+  let local_dir = env.root.join("local-cache");
+  std::fs::create_dir_all(&local_dir)?;
+  let local_mkv = local_dir.join("Long.Transcode.mkv");
+  run_ffmpeg(
+    &env.ffmpeg_path,
+    &[
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc=size=320x240:rate=24",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=44100",
+      "-t",
+      "30",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "ac3",
+      "-b:a",
+      "192k",
+      "-shortest",
+      local_mkv.to_str().unwrap(),
+    ],
+  )
+  .await?;
+  let added = env.state.add_local_video(local_mkv.to_str().unwrap())?;
+  let id = added["id"].as_str().unwrap().to_string();
+  let snapshot = env.state.snapshot();
+  let entry = snapshot["library"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|entry| entry["id"] == id)
+    .cloned()
+    .ok_or_else(|| anyhow!("local entry missing"))?;
+  let url = entry["url"].as_str().unwrap();
+  let path = url
+    .strip_prefix(&format!("http://127.0.0.1:{}", env.media_port))
+    .ok_or_else(|| anyhow!("unexpected local url {url}"))?
+    .to_string();
+  let metadata = std::fs::metadata(&local_mkv)?;
+  let mtime_ms = metadata.modified()?.duration_since(UNIX_EPOCH)?.as_millis();
+  let hash: String = entry["infoHash"]
+    .as_str()
+    .unwrap()
+    .chars()
+    .filter(|character| character.is_ascii_alphanumeric())
+    .collect();
+  let cache_path = env
+    .data_dir
+    .join("transcodes")
+    .join(format!("{hash}-0-{}-{mtime_ms}.mp4", metadata.len()));
+  let transcode_dir = env.data_dir.join("transcodes");
+
+  env
+    .state
+    .transcode_jobs
+    .lock()
+    .unwrap()
+    .insert(cache_path.clone());
+  let (head, body) = http_request(env.media_port, &path, "").await?;
+  assert!(head.starts_with("HTTP/1.1 200"), "head: {head}");
+  assert!(body.len() > 1000, "body too small: {}", body.len());
+  assert!(!cache_path.exists());
+  assert!(!std::fs::read_dir(&transcode_dir)?
+    .flatten()
+    .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")));
+  env.state.transcode_jobs.lock().unwrap().remove(&cache_path);
+
+  let mut stream = TcpStream::connect(("127.0.0.1", env.media_port)).await?;
+  let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+  stream.write_all(request.as_bytes()).await?;
+  let mut header = Vec::new();
+  let mut chunk = [0u8; 1024];
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while !header.windows(4).any(|window| window == b"\r\n\r\n") {
+    if Instant::now() > deadline {
+      bail!("timed out waiting for transcode headers");
+    }
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await??;
+    if read == 0 {
+      bail!("transcode closed before headers");
+    }
+    header.extend_from_slice(&chunk[..read]);
+  }
+  assert!(String::from_utf8_lossy(&header).starts_with("HTTP/1.1 200"));
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while !env.state.transcode_jobs.lock().unwrap().contains(&cache_path) {
+    if Instant::now() > deadline {
+      bail!("transcode job was not registered");
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  drop(stream);
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while !env.state.transcode_jobs.lock().unwrap().is_empty() {
+    if Instant::now() > deadline {
+      bail!("transcode job did not stop after abort");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(!cache_path.exists());
+  assert!(!std::fs::read_dir(&transcode_dir)?
+    .flatten()
+    .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")));
 
   drop(env);
   Ok(())
@@ -831,6 +1075,24 @@ async fn saved_titles_and_cache_management() -> anyhow::Result<()> {
   assert_eq!(info["transcode"]["bytes"], 50);
   assert!(!transcode_dir.join("cached.mp4").exists());
   assert!(transcode_dir.join("active.tmp").exists());
+
+  let active_cache = transcode_dir.join("active-job.mp4");
+  std::fs::write(&active_cache, vec![3u8; 25])?;
+  env
+    .state
+    .transcode_jobs
+    .lock()
+    .unwrap()
+    .insert(active_cache.clone());
+  let info = env.state.clear_cache("transcode", None).await?;
+  assert!(active_cache.exists());
+  assert_eq!(info["transcode"]["files"], 2);
+  assert_eq!(info["transcode"]["bytes"], 75);
+  env.state.transcode_jobs.lock().unwrap().remove(&active_cache);
+  let info = env.state.clear_cache("transcode", None).await?;
+  assert!(!active_cache.exists());
+  assert_eq!(info["transcode"]["files"], 1);
+  assert_eq!(info["transcode"]["bytes"], 50);
 
   let info = env.state.clear_cache("probe", None).await?;
   assert_eq!(info["probe"]["entries"], 0);

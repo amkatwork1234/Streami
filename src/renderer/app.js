@@ -29,6 +29,19 @@
     localPlayback: null,
     loadedLocalId: null,
     localLoaderMode: 'hidden',
+    androidPlayer: {
+      active: false,
+      key: null,
+      position: 0,
+      duration: 0,
+      paused: true,
+      ended: false,
+      speed: 1,
+      audioTracks: [],
+      subtitleTracks: [],
+      selectedAudio: 0,
+      selectedSubtitle: -1
+    },
     expanded: new Set(),
     expandedSeries: new Set(),
     libraryView: {
@@ -415,7 +428,239 @@
     return key === 'stream' ? streamPlaybackTarget() : localPlaybackTarget()
   }
 
+  function androidPlayerAvailable () {
+    return Boolean(api?.platform === 'android' && api?.androidPlayer?.available)
+  }
+
+  function androidPlayerActive (key = null) {
+    const player = state.androidPlayer
+    return Boolean(player.active && (!key || player.key === key))
+  }
+
+  function playbackPosition (key) {
+    if (androidPlayerActive(key)) return Math.max(0, state.androidPlayer.position || 0)
+    const video = playbackVideo(key)
+    return Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0
+  }
+
+  function playbackIsPlaying (key) {
+    if (androidPlayerActive(key)) return !state.androidPlayer.paused && !state.androidPlayer.ended
+    const video = playbackVideo(key)
+    return !video.paused && !video.ended
+  }
+
+  function androidPlayerRectFor (video) {
+    const rect = video.getBoundingClientRect()
+    return {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+      dpr: window.devicePixelRatio || 1
+    }
+  }
+
+  function syncAndroidPlayerRect () {
+    if (!androidPlayerAvailable() || !state.androidPlayer.active) return
+    const video = state.androidPlayer.key === 'local' ? els.localVideo : els.streamVideo
+    const rect = androidPlayerRectFor(video)
+    if (rect.width <= 0 || rect.height <= 0) return
+    api.androidPlayer.setRect(rect.x, rect.y, rect.width, rect.height, rect.dpr).catch(() => {})
+  }
+
+  let androidRectFrame = null
+  let androidRectTimer = null
+
+  function scheduleAndroidPlayerRect () {
+    if (androidRectFrame == null) {
+      androidRectFrame = requestAnimationFrame(() => {
+        androidRectFrame = null
+        syncAndroidPlayerRect()
+      })
+    }
+    clearTimeout(androidRectTimer)
+    androidRectTimer = setTimeout(syncAndroidPlayerRect, 150)
+  }
+
+  function androidPlayerLoad (key, stream, { startTime = 0, autoplay = true } = {}) {
+    if (!androidPlayerAvailable()) return false
+    const video = key === 'local' ? els.localVideo : els.streamVideo
+    video.classList.add('native-player-hidden')
+    const rect = androidPlayerRectFor(video)
+    const speed = playbackRate()
+    state.androidPlayer = {
+      ...state.androidPlayer,
+      active: true,
+      key,
+      position: startTime,
+      duration: Number.isFinite(stream.duration) && stream.duration > 0 ? stream.duration : 0,
+      paused: !autoplay,
+      ended: false,
+      speed,
+      audioTracks: [],
+      subtitleTracks: [],
+      selectedAudio: 0,
+      selectedSubtitle: -1
+    }
+    api.androidPlayer.load({
+      url: stream.url,
+      key,
+      startPosition: startTime,
+      autoplay,
+      speed,
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      dpr: rect.dpr
+    }).then((result) => {
+      if (result?.ok) return
+      if (state.androidPlayer.key !== key) return
+      state.androidPlayer.active = false
+      state.androidPlayer.key = null
+      state.androidPlayer.paused = true
+      video.classList.remove('native-player-hidden')
+      const message = result?.error || 'The native player could not start.'
+      if (key === 'stream') setStreamLoader('error', 'Playback failed', message)
+      else setLocalLoader('error', 'Playback failed', message)
+    }).catch((error) => {
+      if (state.androidPlayer.key !== key) return
+      state.androidPlayer.active = false
+      state.androidPlayer.key = null
+      state.androidPlayer.paused = true
+      video.classList.remove('native-player-hidden')
+      const message = error?.message || 'The native player could not start.'
+      if (key === 'stream') setStreamLoader('error', 'Playback failed', message)
+      else setLocalLoader('error', 'Playback failed', message)
+    })
+    scheduleAndroidPlayerRect()
+    return true
+  }
+
+  function androidPlayerStop (key = null) {
+    if (!androidPlayerAvailable()) return
+    if (key && state.androidPlayer.key !== key) return
+    if (!state.androidPlayer.active) return
+    api.androidPlayer.stop().catch(() => {})
+    state.androidPlayer.active = false
+    state.androidPlayer.key = null
+    state.androidPlayer.paused = true
+    state.androidPlayer.ended = false
+    els.streamVideo.classList.remove('native-player-hidden')
+    els.localVideo.classList.remove('native-player-hidden')
+  }
+
+  function renderAndroidTracks (key) {
+    const player = state.androidPlayer
+    const tracks = player.audioTracks.map((track) => ({
+      ordinal: track.index,
+      label: track.label || `Audio ${track.index + 1}`
+    }))
+    if (key === 'stream') {
+      if (state.activeStream) {
+        state.activeStream.audios = tracks
+        state.activeStream.audioIndex = player.selectedAudio
+      }
+      renderAudioTracks()
+    } else if (key === 'local') {
+      if (state.localPlayback) {
+        state.localPlayback.audios = tracks
+        state.localPlayback.audioIndex = player.selectedAudio
+      }
+      renderLocalAudioTracks()
+    }
+    renderSubtitleBar(key)
+  }
+
+  function updateAndroidRemaining (key) {
+    if (key !== 'local') return
+    const duration = state.androidPlayer.duration
+    const position = state.androidPlayer.position
+    if (!Number.isFinite(duration) || duration <= 0) {
+      els.localRemaining.textContent = 'Time remaining unavailable'
+      return
+    }
+    const seconds = Math.max(0, Math.ceil(duration - position))
+    els.localRemaining.textContent = `${seconds ? formatDuration(seconds) : '0:00'} remaining`
+  }
+
+  function handleAndroidPlayerEvent (event) {
+    if (!event || typeof event !== 'object') return
+    const player = state.androidPlayer
+    if (!player.active) return
+    const key = player.key
+    if (!key) return
+    const type = event.type
+    if (type === 'ready') {
+      if (Number.isFinite(event.durationMs) && event.durationMs > 0) {
+        player.duration = event.durationMs / 1000
+        if (key === 'local' && state.localPlayback) {
+          state.localPlayback.duration = player.duration
+          updateWatchMeta(findEntry(state.localPlayback.id))
+        }
+      }
+    } else if (type === 'playing') {
+      player.paused = false
+      player.ended = false
+      if (Number.isFinite(event.positionMs)) player.position = Math.max(0, event.positionMs / 1000)
+      if (Number.isFinite(event.durationMs) && event.durationMs > 0) player.duration = event.durationMs / 1000
+      state.playbackProgress[key].started = true
+      clearNextUp(key)
+      if (key === 'stream') setStreamLoader('hidden')
+      else setLocalLoader('hidden')
+    } else if (type === 'paused') {
+      player.paused = true
+      if (Number.isFinite(event.positionMs)) player.position = Math.max(0, event.positionMs / 1000)
+      if (Number.isFinite(event.durationMs) && event.durationMs > 0) player.duration = event.durationMs / 1000
+      savePlaybackProgress(key, { force: true })
+    } else if (type === 'buffering') {
+      if (key === 'stream') setStreamLoader('hidden')
+      else setLocalLoader('hidden')
+    } else if (type === 'time') {
+      if (Number.isFinite(event.positionMs)) player.position = Math.max(0, event.positionMs / 1000)
+      if (Number.isFinite(event.durationMs) && event.durationMs > 0) {
+        player.duration = event.durationMs / 1000
+        if (key === 'local' && state.localPlayback) {
+          state.localPlayback.duration = player.duration
+          updateWatchMeta(findEntry(state.localPlayback.id))
+        }
+      }
+      savePlaybackProgress(key)
+    } else if (type === 'ended') {
+      player.ended = true
+      player.paused = true
+      if (Number.isFinite(event.positionMs)) player.position = Math.max(0, event.positionMs / 1000)
+      clearPlaybackProgress(key)
+      handleEnded(key)
+    } else if (type === 'error') {
+      player.paused = true
+      const message = event.message || 'Playback failed.'
+      if (key === 'stream') setStreamLoader('error', 'Playback failed', message)
+      else setLocalLoader('error', 'Playback failed', message)
+    } else if (type === 'tracks') {
+      player.audioTracks = Array.isArray(event.audioTracks) ? event.audioTracks : []
+      player.subtitleTracks = Array.isArray(event.subtitleTracks) ? event.subtitleTracks : []
+      player.selectedAudio = Number.isInteger(event.selectedAudio) ? event.selectedAudio : 0
+      player.selectedSubtitle = Number.isInteger(event.selectedSubtitle) ? event.selectedSubtitle : -1
+      const entry = state.subtitles[key]
+      if (entry) {
+        if (player.selectedSubtitle >= 0) entry.activeId = `native:${player.selectedSubtitle}`
+        else if (entry.activeId?.startsWith('native:')) entry.activeId = null
+      }
+      renderAndroidTracks(key)
+    } else if (type === 'fullscreen') {
+      document.body.classList.toggle('is-player-fullscreen', Boolean(event.fullscreen))
+      scheduleAndroidPlayerRect()
+    }
+    if (key === 'local' && ['ready', 'playing', 'paused', 'time', 'ended'].includes(type)) {
+      updateAndroidRemaining(key)
+    }
+  }
+
   function playbackDuration (key) {
+    if (androidPlayerActive(key) && Number.isFinite(state.androidPlayer.duration) && state.androidPlayer.duration > 0) {
+      return state.androidPlayer.duration
+    }
     const video = playbackVideo(key)
     if (Number.isFinite(video.duration) && video.duration > 0) return video.duration
     if (key === 'stream') {
@@ -439,8 +684,7 @@
     if (!tracker.started) return
     const target = playbackTarget(key)
     if (!target) return
-    const video = playbackVideo(key)
-    const position = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0
+    const position = playbackPosition(key)
     const duration = playbackDuration(key)
     const now = Date.now()
     if (!force && now - tracker.lastSentAt < PROGRESS_SAVE_INTERVAL) return
@@ -807,6 +1051,11 @@
     if (previous === 'player' && next !== 'player') {
       savePlaybackProgress('stream', { force: true })
       clearNextUp('stream')
+      if (androidPlayerActive('stream')) {
+        state.streamSwitch = { autoplay: false, startTime: playbackPosition('stream') }
+        androidPlayerStop('stream')
+        state.loadedStreamKey = null
+      }
       if (document.pictureInPictureElement !== els.streamVideo) pauseVideo(els.streamVideo)
       if (state.activeStream && state.streamLoaderMode !== 'error') setStreamLoader('hidden')
     }
@@ -846,14 +1095,12 @@
     const streamPlaying = Boolean(
       state.activeStream &&
       (state.view === 'player' || streamPip) &&
-      !els.streamVideo.paused &&
-      !els.streamVideo.ended
+      playbackIsPlaying('stream')
     )
     const localPlaying = Boolean(
       state.localPlayback &&
       (state.view === 'watch' || localPip) &&
-      !els.localVideo.paused &&
-      !els.localVideo.ended
+      playbackIsPlaying('local')
     )
     return streamPlaying || localPlaying
   }
@@ -937,6 +1184,10 @@
 
   async function setFullscreen (value) {
     try {
+      if (androidPlayerAvailable()) {
+        syncFullscreen(Boolean(value))
+        return
+      }
       if (value) {
         const video = state.view === 'watch' ? els.localVideo
           : state.view === 'player' ? els.streamVideo : null
@@ -956,7 +1207,12 @@
   }
 
   function syncFullscreen (active) {
-    document.body.classList.toggle('is-player-fullscreen', Boolean(active))
+    const next = Boolean(active)
+    document.body.classList.toggle('is-player-fullscreen', next)
+    if (androidPlayerAvailable()) {
+      api.androidPlayer.setFullscreen(next).catch(() => {})
+      scheduleAndroidPlayerRect()
+    }
   }
 
   function pictureInPictureVideo (target) {
@@ -1047,6 +1303,14 @@
     video.load()
     applyPlaybackRate(video)
 
+    if (androidPlayerAvailable()) {
+      const startTime = transition?.startTime > 0.5 ? transition.startTime : 0
+      const autoplay = transition ? Boolean(transition.autoplay) : true
+      androidPlayerLoad('stream', stream, { startTime, autoplay })
+      setStreamLoader('hidden')
+      return
+    }
+
     if (stream.local) {
       setStreamLoader('loading', 'Opening saved video…', 'Loading from your Library.')
     } else if (stream.videoTranscode) {
@@ -1112,6 +1376,7 @@
   let mseUpgradeTimer = null
 
   function scheduleMseUpgrade (stream, attempt = 0) {
+    if (androidPlayerAvailable()) return
     clearTimeout(mseUpgradeTimer)
     if (!stream || stream.local || !stream.transcode || stream.duration || attempt > 6) return
 
@@ -1120,9 +1385,9 @@
       if (!current || current.infoHash !== stream.infoHash || current.fileIndex !== stream.fileIndex) return
       try {
         // The first probe timed out. Playback has cached the header pieces by
-        // now, so probing again usually succeeds and enables MSE.
+        // now, so probing again usually succeeds and enables direct play or MSE.
         const result = await invoke('streamFile', stream.infoHash, stream.fileIndex, { audioIndex: stream.audioIndex || 0 })
-        if (!result || !canPlayWithMse(result)) {
+        if (!result || (result.transcode && !canPlayWithMse(result))) {
           scheduleMseUpgrade(stream, attempt + 1)
           return
         }
@@ -1135,6 +1400,7 @@
         state.streamSwitch = { autoplay, startTime }
         state.loadedStreamKey = `${state.activeStream.infoHash}:${state.activeStream.fileIndex}:${state.activeStream.url}`
         loadStreamSource(state.activeStream)
+        renderPlaybackInfo()
       } catch {
         scheduleMseUpgrade(stream, attempt + 1)
       }
@@ -1450,6 +1716,7 @@
     }
     renderPlaybackInfo()
     renderAudioTracks()
+    if (androidPlayerActive('stream')) scheduleAndroidPlayerRect()
   }
 
   function renderPendingPlayback () {
@@ -1547,6 +1814,17 @@
           retryStream()
           return
         }
+        if (androidPlayerAvailable()) {
+          if (androidPlayerActive('stream')) {
+            api.androidPlayer.play().catch(() => {})
+            els.playbackZone.classList.remove('hidden')
+            renderPlaybackInfo()
+            return
+          }
+          state.loadedStreamKey = null
+          renderCurrentView()
+          return
+        }
         els.playbackZone.classList.remove('hidden')
         const playPromise = els.streamVideo.play()
         if (playPromise?.catch) playPromise.catch(() => {})
@@ -1580,7 +1858,7 @@
 
   function retryStream () {
     if (!state.activeStream) return
-    const currentTime = Number.isFinite(els.streamVideo.currentTime) ? els.streamVideo.currentTime : 0
+    const currentTime = playbackPosition('stream')
     const saved = resumeTimeFor(state.activeStream.playback?.position, state.activeStream.playback?.duration || state.activeStream.duration)
     state.streamSwitch = { autoplay: true, startTime: currentTime > 0.5 ? currentTime : saved }
     state.loadedStreamKey = null
@@ -1594,6 +1872,7 @@
     // (which closes the transcode response and kills ffmpeg), timers, subtitle
     // tracks and pending selections.
     if (state.activeStream) savePlaybackProgress('stream', { force: true })
+    androidPlayerStop('stream')
     exitPictureInPicture(els.streamVideo)
     pauseVideo(els.streamVideo)
     mseStop()
@@ -1632,8 +1911,8 @@
         return
       }
       if (entry.url !== stream.url) {
-        const resumeTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
-        const wasPlaying = !video.paused && !video.ended
+        const resumeTime = playbackPosition('stream')
+        const wasPlaying = playbackIsPlaying('stream')
         state.activeStream = {
           ...stream,
           url: entry.url,
@@ -1656,8 +1935,8 @@
     // The download finished, so the active torrent became a Library item.
     const entry = snapshot.library.find((item) => item.infoHash === stream.infoHash && item.fileIndex === stream.fileIndex)
     if (entry && entry.url) {
-      const resumeTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
-      const wasPlaying = !video.paused && !video.ended
+      const resumeTime = playbackPosition('stream')
+      const wasPlaying = playbackIsPlaying('stream')
       state.activeStream = {
         infoHash: entry.infoHash,
         fileIndex: entry.fileIndex,
@@ -2525,6 +2804,13 @@
     if (!entry) return
     if (state.loadedLocalId === entry.id) {
       clearPlaybackProgress('local')
+      if (androidPlayerActive('local')) {
+        state.androidPlayer.position = 0
+        state.androidPlayer.ended = false
+        api.androidPlayer.seek(0).catch(() => {})
+        api.androidPlayer.play().catch(() => {})
+        return
+      }
       try { els.localVideo.currentTime = 0 } catch {}
       const playPromise = els.localVideo.play()
       if (playPromise?.catch) playPromise.catch(() => {})
@@ -2535,6 +2821,7 @@
 
   function closeLocalPlayback ({ release = false } = {}) {
     if (state.localPlayback) savePlaybackProgress('local', { force: true })
+    if (release) androidPlayerStop('local')
     exitPictureInPicture(els.localVideo)
     pauseVideo(els.localVideo)
     if (release) {
@@ -2584,6 +2871,11 @@
   function startLocalMedia (entry, playback, info, { startTime = 0, autoplay = true } = {}) {
     const video = els.localVideo
     const mediaUrl = localMediaUrl(entry, playback.audioIndex || 0)
+    if (androidPlayerAvailable()) {
+      androidPlayerLoad('local', { url: mediaUrl, duration: playback.duration }, { startTime, autoplay })
+      setLocalLoader('hidden')
+      return
+    }
     if (info?.transcode && playback.duration && typeof window.MediaSource === 'function') {
       mseStart({ url: mediaUrl, duration: playback.duration }, { video, startTime, autoplay })
     } else {
@@ -2664,6 +2956,7 @@
     els.watchTitle.title = entry.fileName
     updateWatchMeta(entry)
     renderLocalAudioTracks()
+    if (androidPlayerActive('local')) scheduleAndroidPlayerRect()
     const next = nextUpDescriptor('local')
     if (els.watchNextButton) {
       els.watchNextButton.classList.toggle('hidden', !next)
@@ -2698,6 +2991,9 @@
     if (entry.tracks.length) {
       options.push(`<optgroup label="In this file">${entry.tracks.map((track) => `<option value="${esc(track.id)}">${esc(track.label)}</option>`).join('')}</optgroup>`)
     }
+    if (androidPlayerActive(key) && state.androidPlayer.subtitleTracks.length) {
+      options.push(`<optgroup label="Embedded">${state.androidPlayer.subtitleTracks.map((track) => `<option value="native:${track.index}">${esc(track.label || `Subtitle ${track.index + 1}`)}</option>`).join('')}</optgroup>`)
+    }
     if (entry.error) {
       options.push(`<optgroup label="In this file"><option value="off" disabled>${esc(entry.error)}</option></optgroup>`)
     }
@@ -2710,7 +3006,9 @@
       options.push(`<optgroup label="Online"><option value="off" disabled>${esc(entry.onlineError)}</option></optgroup>`)
     }
 
-    options.push('<option value="__open__">Open subtitle file…</option>')
+    if (!androidPlayerAvailable()) {
+      options.push('<option value="__open__">Open subtitle file…</option>')
+    }
 
     select.innerHTML = options.join('')
     select.value = entry.activeId || 'off'
@@ -2753,6 +3051,11 @@
     resetSubtitles(key)
     const entry = state.subtitles[key]
     entry.target = target
+    if (androidPlayerAvailable()) {
+      entry.loading = false
+      renderSubtitleBar(key)
+      return
+    }
     entry.loading = true
     refreshSubtitleControls()
     renderSubtitleBar(key)
@@ -2833,6 +3136,10 @@
     if (persist) setLocalSetting(PLAYBACK_RATE_KEY, String(next))
     applyPlaybackRate(els.streamVideo, next)
     applyPlaybackRate(els.localVideo, next)
+    if (androidPlayerActive()) {
+      state.androidPlayer.speed = next
+      api.androidPlayer.setSpeed(next).catch(() => {})
+    }
     syncPlaybackRateControls(next)
     if (notify) showToast(`Speed: ${formatPlaybackRate(next)}`, 'info')
   }
@@ -3073,9 +3380,24 @@
       return
     }
 
+    if (value.startsWith('native:')) {
+      if (!androidPlayerActive(key)) return
+      const index = Number(value.slice(7))
+      const result = await api.androidPlayer.selectSubtitle(index)
+      if (!result?.ok) {
+        showToast(result?.error || 'Could not select the subtitle.', 'error')
+        return
+      }
+      clearSubtitleTrack(key)
+      entry.activeId = value
+      renderSubtitleBar(key)
+      return
+    }
+
     if (value === 'off') {
       clearSubtitleTrack(key)
       entry.activeId = null
+      if (androidPlayerActive(key)) api.androidPlayer.selectSubtitle(-1).catch(() => {})
       renderSubtitleBar(key)
       return
     }
@@ -3149,6 +3471,20 @@
   async function switchAudio (audioIndex) {
     const current = state.activeStream
     if (!current || current.local) return
+    if (androidPlayerActive('stream')) {
+      const result = await api.androidPlayer.selectAudio(audioIndex)
+      if (!result?.ok) {
+        showToast(result?.error || 'Could not switch audio.', 'error')
+        renderAudioTracks()
+        return
+      }
+      state.androidPlayer.selectedAudio = audioIndex
+      current.audioIndex = audioIndex
+      renderAudioTracks()
+      const label = state.androidPlayer.audioTracks.find((track) => track.index === audioIndex)?.label || 'default'
+      showToast(`Audio: ${label}`, 'info')
+      return
+    }
     const video = els.streamVideo
     const startTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
     const autoplay = !video.paused
@@ -3174,6 +3510,20 @@
     if (!playback?.id) return
     const entry = findEntry(playback.id)
     if (!entry) return
+    if (androidPlayerActive('local')) {
+      const result = await api.androidPlayer.selectAudio(audioIndex)
+      if (!result?.ok) {
+        showToast(result?.error || 'Could not switch audio.', 'error')
+        renderLocalAudioTracks()
+        return
+      }
+      state.androidPlayer.selectedAudio = audioIndex
+      playback.audioIndex = audioIndex
+      renderLocalAudioTracks()
+      const label = state.androidPlayer.audioTracks.find((track) => track.index === audioIndex)?.label || 'default'
+      showToast(`Audio: ${label}`, 'info')
+      return
+    }
     const video = els.localVideo
     const startTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
     const autoplay = !video.paused
@@ -5056,21 +5406,40 @@
       applyPlaybackRate(video)
     }
 
-    streamVideo.addEventListener('waiting', () => {
+    const showStreamBuffering = (sub) => {
       if (!state.activeStream || state.streamLoaderMode === 'error') return
-      setStreamLoader('buffering', 'Buffering…', 'Waiting for the next pieces from peers.')
+      if (streamVideo.paused || streamVideo.ended || streamVideo.readyState >= 3) return
+      setStreamLoader('buffering', 'Buffering…', sub)
+    }
+
+    streamVideo.addEventListener('waiting', () => {
+      showStreamBuffering('Waiting for the next pieces from peers.')
     })
 
     streamVideo.addEventListener('stalled', () => {
-      if (!state.activeStream || state.streamLoaderMode === 'error') return
-      setStreamLoader('buffering', 'Buffering…', 'The stream stalled. Waiting for peers to send more pieces.')
+      showStreamBuffering('The stream stalled. Waiting for peers to send more pieces.')
     })
 
     const hideStreamLoader = () => {
       if (state.activeStream && state.streamLoaderMode !== 'error') setStreamLoader('hidden')
     }
+    const hideStreamBuffering = () => {
+      if (state.activeStream && state.streamLoaderMode === 'buffering') setStreamLoader('hidden')
+    }
+    const streamIsPlaying = () => !streamVideo.paused && !streamVideo.ended
     streamVideo.addEventListener('canplay', hideStreamLoader)
+    streamVideo.addEventListener('canplaythrough', hideStreamLoader)
     streamVideo.addEventListener('playing', hideStreamLoader)
+    streamVideo.addEventListener('timeupdate', () => {
+      if (streamIsPlaying()) hideStreamBuffering()
+    })
+    streamVideo.addEventListener('progress', () => {
+      if (streamIsPlaying()) hideStreamBuffering()
+    })
+    streamVideo.addEventListener('seeked', () => {
+      if (streamIsPlaying()) hideStreamBuffering()
+    })
+    streamVideo.addEventListener('pause', hideStreamBuffering)
     streamVideo.addEventListener('seeking', mseOnSeeking)
     streamVideo.addEventListener('loadedmetadata', () => {
       if (state.activeStream && state.streamLoaderMode === 'buffering') setStreamLoader('hidden')
@@ -5079,6 +5448,30 @@
     streamVideo.addEventListener('error', () => {
       if (!state.activeStream || !streamVideo.getAttribute('src')) return
       if (!streamVideo.error) return
+      const current = state.activeStream
+      const code = streamVideo.error.code
+      if (!current.transcode && !current.local && !current.forceTranscodeTried && (code === 3 || code === 4)) {
+        current.forceTranscodeTried = true
+        const autoplay = !streamVideo.paused
+        const currentTime = Number.isFinite(streamVideo.currentTime) ? streamVideo.currentTime : 0
+        const saved = resumeTimeFor(current.playback?.position, current.playback?.duration || current.duration)
+        const startTime = currentTime > 0.5 ? currentTime : saved
+        invoke('streamFile', current.infoHash, current.fileIndex, {
+          audioIndex: current.audioIndex || 0,
+          forceTranscode: true
+        }).then((result) => {
+          if (state.activeStream !== current) return
+          state.activeStream = { ...current, ...result, forceTranscodeTried: true }
+          state.streamSwitch = { autoplay, startTime }
+          state.loadedStreamKey = null
+          loadStreamSource(state.activeStream)
+          scheduleMseUpgrade(state.activeStream)
+          renderPlaybackInfo()
+        }).catch(() => {
+          if (state.activeStream === current) setStreamLoader('error', 'Playback failed', streamErrorText(streamVideo))
+        })
+        return
+      }
       setStreamLoader('error', 'Playback failed', streamErrorText(streamVideo))
     })
 
@@ -5088,12 +5481,28 @@
     const hideLocalLoader = () => {
       if (state.localPlayback && state.localLoaderMode !== 'error') setLocalLoader('hidden')
     }
+    const hideLocalBuffering = () => {
+      if (state.localPlayback && state.localLoaderMode === 'buffering') setLocalLoader('hidden')
+    }
+    const localIsPlaying = () => !localVideo.paused && !localVideo.ended
     localVideo.addEventListener('canplay', hideLocalLoader)
+    localVideo.addEventListener('canplaythrough', hideLocalLoader)
     localVideo.addEventListener('playing', hideLocalLoader)
+    localVideo.addEventListener('timeupdate', () => {
+      if (localIsPlaying()) hideLocalBuffering()
+    })
+    localVideo.addEventListener('progress', () => {
+      if (localIsPlaying()) hideLocalBuffering()
+    })
+    localVideo.addEventListener('seeked', () => {
+      if (localIsPlaying()) hideLocalBuffering()
+    })
+    localVideo.addEventListener('pause', hideLocalBuffering)
 
     localVideo.addEventListener('waiting', () => {
       if (!state.localPlayback || state.localLoaderMode === 'error') return
-      setLocalLoader('loading', 'Buffering…', 'Reading the next part of the file from your disk.')
+      if (localVideo.paused || localVideo.ended || localVideo.readyState >= 3) return
+      setLocalLoader('buffering', 'Buffering…', 'Reading the next part of the file from your disk.')
     })
 
     localVideo.addEventListener('loadedmetadata', () => {
@@ -5128,6 +5537,15 @@
     syncPlaybackRateControls()
     syncPictureInPictureButtons()
     bindDropEvents()
+    api?.androidPlayer?.onEvent(handleAndroidPlayerEvent)
+    window.addEventListener('resize', scheduleAndroidPlayerRect)
+    window.visualViewport?.addEventListener('resize', scheduleAndroidPlayerRect)
+    els.main?.addEventListener('scroll', scheduleAndroidPlayerRect, { passive: true })
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(scheduleAndroidPlayerRect)
+      observer.observe(els.streamVideo)
+      observer.observe(els.localVideo)
+    }
 
     if (!api) {
       hideBoot()
