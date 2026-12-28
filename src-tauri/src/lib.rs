@@ -266,33 +266,62 @@ fn open_data_folder(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
 async fn add_local_video(
   app: AppHandle,
   state: State<'_, Arc<AppState>>,
+  player: State<'_, player::PlayerHandle>,
 ) -> Result<Value, String> {
-  let (sender, receiver) = tokio::sync::oneshot::channel();
-  app
-    .dialog()
-    .file()
-    .add_filter(
-      "Video files",
-      &[
-        "mp4", "m4v", "mkv", "webm", "mov", "ogv", "ogm", "avi", "wmv", "flv", "mpg", "mpeg", "ts",
-        "m2ts", "3gp", "3g2", "vob",
-      ],
-    )
-    .pick_file(move |file_path| {
-      let _ = sender.send(file_path);
-    });
-  let Some(file_path) = receiver.await.map_err(|error| error.to_string())? else {
-    return Ok(json!({ "canceled": true }));
-  };
-  let path = file_path.into_path().map_err(|error| error.to_string())?;
-  let added = state
-    .add_local_video(&path.to_string_lossy())
-    .map_err(|error| error.to_string())?;
-  let mut result = added;
-  if let Some(object) = result.as_object_mut() {
-    object.insert("canceled".to_string(), json!(false));
+  #[cfg(target_os = "android")]
+  {
+    let _ = &app;
+    let picked = player.pick_local_video().await?;
+    if picked
+      .get("canceled")
+      .and_then(Value::as_bool)
+      .unwrap_or(false)
+    {
+      return Ok(json!({ "canceled": true }));
+    }
+    let path = picked
+      .get("path")
+      .and_then(Value::as_str)
+      .ok_or_else(|| "The selected video could not be imported.".to_string())?;
+    let added = state
+      .add_local_video(path)
+      .map_err(|error| error.to_string())?;
+    let mut result = added;
+    if let Some(object) = result.as_object_mut() {
+      object.insert("canceled".to_string(), json!(false));
+    }
+    return Ok(result);
   }
-  Ok(result)
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &player;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app
+      .dialog()
+      .file()
+      .add_filter(
+        "Video files",
+        &[
+          "mp4", "m4v", "mkv", "webm", "mov", "ogv", "ogm", "avi", "wmv", "flv", "mpg", "mpeg", "ts",
+          "m2ts", "3gp", "3g2", "vob",
+        ],
+      )
+      .pick_file(move |file_path| {
+        let _ = sender.send(file_path);
+      });
+    let Some(file_path) = receiver.await.map_err(|error| error.to_string())? else {
+      return Ok(json!({ "canceled": true }));
+    };
+    let path = file_path.into_path().map_err(|error| error.to_string())?;
+    let added = state
+      .add_local_video(&path.to_string_lossy())
+      .map_err(|error| error.to_string())?;
+    let mut result = added;
+    if let Some(object) = result.as_object_mut() {
+      object.insert("canceled".to_string(), json!(false));
+    }
+    Ok(result)
+  }
 }
 
 #[tauri::command]

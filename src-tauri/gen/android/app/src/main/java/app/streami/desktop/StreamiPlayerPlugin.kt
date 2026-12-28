@@ -1,15 +1,25 @@
 package app.streami.desktop
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
+import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResult
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.C
@@ -25,12 +35,15 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.roundToInt
 
 private data class PlayerRect(
@@ -65,6 +78,17 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
   private var lastStartPositionMs = 0L
   private var lastAutoplay = true
   private var lastSpeed = 1f
+  private var subtitleContainer: FrameLayout? = null
+  private var subtitleView: TextView? = null
+  private var subtitleScale = 1f
+  private var subtitleBackground = 0.55f
+  private var subtitlePosition = 10f
+  private var lastSubtitleText = ""
+  private var rendererReady = false
+  private var initialIntentHandled = false
+  private val pendingMagnets = mutableListOf<String>()
+  private var backCallback: OnBackPressedCallback? = null
+  private var backPending = false
   private val handler = Handler(Looper.getMainLooper())
 
   private val ticker = object : Runnable {
@@ -121,6 +145,15 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
       }
     }
 
+    override fun onPositionDiscontinuity(
+      oldPosition: Player.PositionInfo,
+      newPosition: Player.PositionInfo,
+      reason: Int
+    ) {
+      val p = player ?: return
+      emitTime(p)
+    }
+
     override fun onPlayerError(error: PlaybackException) {
       val decoderError = error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
         error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
@@ -145,6 +178,54 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
 
   override fun load(webView: WebView) {
     this.webView = webView
+    installBackHandler()
+    if (!initialIntentHandled) {
+      initialIntentHandled = true
+      handleMagnetIntent(activity.intent)
+    }
+  }
+
+  private fun installBackHandler() {
+    if (backCallback != null) return
+    val app = activity as? AppCompatActivity ?: return
+    val callback = object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        if (backPending) return
+        val view = webView
+        if (view == null) {
+          isEnabled = false
+          app.onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
+          return
+        }
+        backPending = true
+        val timeout = Runnable {
+          if (!backPending) return@Runnable
+          backPending = false
+          isEnabled = false
+          app.onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
+        }
+        handler.postDelayed(timeout, 800)
+        view.evaluateJavascript(
+          "(function(){try{return window.__streamiAndroidBack ? window.__streamiAndroidBack() : false}catch(e){return false}})()"
+        ) { result ->
+          handler.removeCallbacks(timeout)
+          if (!backPending) return@evaluateJavascript
+          backPending = false
+          if (result == "true") return@evaluateJavascript
+          isEnabled = false
+          app.onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
+        }
+      }
+    }
+    app.onBackPressedDispatcher.addCallback(app, callback)
+    backCallback = callback
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    handleMagnetIntent(intent)
   }
 
   override fun onPause(activity: AppCompatActivity) {
@@ -155,6 +236,8 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
 
   override fun onDestroy(activity: AppCompatActivity) {
     handler.removeCallbacks(ticker)
+    backCallback?.remove()
+    backCallback = null
     activity.runOnUiThread {
       player?.release()
       player = null
@@ -162,6 +245,31 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         (view.parent as? ViewGroup)?.removeView(view)
       }
       playerView = null
+      subtitleContainer?.let { view ->
+        (view.parent as? ViewGroup)?.removeView(view)
+      }
+      subtitleContainer = null
+      subtitleView = null
+    }
+  }
+
+  private fun handleMagnetIntent(intent: Intent?) {
+    if (intent == null || intent.action != Intent.ACTION_VIEW) return
+    val url = intent.dataString ?: return
+    if (!url.startsWith("magnet:", ignoreCase = true)) return
+    if (rendererReady) {
+      emitMagnet(url)
+    } else {
+      pendingMagnets.add(url)
+    }
+  }
+
+  private fun emitMagnet(url: String) {
+    val payload = JSObject()
+    payload.put("url", url)
+    val script = "window.__streamiAndroidMagnetEvent && window.__streamiAndroidMagnetEvent(${payload})"
+    webView?.post {
+      webView?.evaluateJavascript(script, null)
     }
   }
 
@@ -248,10 +356,95 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
     content.addView(view, FrameLayout.LayoutParams(1, 1))
     player = exo
     playerView = view
+    ensureSubtitleView()
     return view
   }
 
-  private fun applyRect(view: PlayerView, rect: PlayerRect) {
+  private fun dp(value: Float): Int =
+    (value * activity.resources.displayMetrics.density).roundToInt()
+
+  private fun ensureSubtitleView(): FrameLayout {
+    val existing = subtitleContainer
+    if (existing != null && subtitleView != null) return existing
+    val content = activity.findViewById<ViewGroup>(android.R.id.content)
+    val container = FrameLayout(activity).apply {
+      clipChildren = false
+      visibility = View.GONE
+    }
+    val text = TextView(activity).apply {
+      setTextColor(Color.WHITE)
+      gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+      setShadowLayer(2f, 0f, 1f, Color.BLACK)
+      setLineSpacing(0f, 1.1f)
+      maxLines = 6
+      ellipsize = TextUtils.TruncateAt.END
+      visibility = View.GONE
+    }
+    container.addView(
+      text,
+      FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+      )
+    )
+    content.addView(container, FrameLayout.LayoutParams(1, 1))
+    subtitleContainer = container
+    subtitleView = text
+    applySubtitleStyle()
+    applySubtitleText()
+    return container
+  }
+
+  private fun applySubtitleStyle() {
+    val text = subtitleView ?: return
+    text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f * subtitleScale)
+    val alpha = (subtitleBackground.coerceIn(0f, 1f) * 255f).roundToInt()
+    text.background = GradientDrawable().apply {
+      setColor(Color.argb(alpha, 0, 0, 0))
+      cornerRadius = dp(6f).toFloat()
+    }
+    text.setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+    updateSubtitleLayout()
+  }
+
+  private fun applySubtitleText() {
+    val container = subtitleContainer ?: return
+    val text = subtitleView ?: return
+    if (lastSubtitleText.isBlank()) {
+      text.text = ""
+      text.visibility = View.GONE
+      container.visibility = View.GONE
+    } else {
+      text.text = lastSubtitleText
+      text.visibility = View.VISIBLE
+      container.visibility = View.VISIBLE
+      container.bringToFront()
+    }
+  }
+
+  private fun updateSubtitleLayout() {
+    val container = subtitleContainer ?: return
+    val text = subtitleView ?: return
+    val params = text.layoutParams as? FrameLayout.LayoutParams ?: return
+    val height = if (fullscreen) {
+      activity.resources.displayMetrics.heightPixels
+    } else {
+      val rect = pendingRect
+      val density = if (rect != null && rect.dpr > 0f) rect.dpr else activity.resources.displayMetrics.density
+      if (rect != null) (rect.height * density).roundToInt() else container.height
+    }
+    params.leftMargin = dp(16f)
+    params.rightMargin = dp(16f)
+    params.bottomMargin = (height * subtitlePosition.coerceIn(0f, 50f) / 100f)
+      .roundToInt()
+      .coerceAtLeast(dp(4f))
+    params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+    text.layoutParams = params
+    text.requestLayout()
+  }
+
+  private fun applyRectToView(view: View, rect: PlayerRect) {
     val density = if (rect.dpr > 0f) rect.dpr else activity.resources.displayMetrics.density
     val width = (rect.width * density).roundToInt().coerceAtLeast(1)
     val height = (rect.height * density).roundToInt().coerceAtLeast(1)
@@ -266,6 +459,12 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
     view.requestLayout()
   }
 
+  private fun applyRect(view: PlayerView, rect: PlayerRect) {
+    applyRectToView(view, rect)
+    subtitleContainer?.let { applyRectToView(it, rect) }
+    updateSubtitleLayout()
+  }
+
   private fun applyFullscreen(view: PlayerView, value: Boolean) {
     if (value) {
       view.layoutParams = FrameLayout.LayoutParams(
@@ -273,9 +472,15 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         ViewGroup.LayoutParams.MATCH_PARENT
       )
       view.requestLayout()
+      subtitleContainer?.layoutParams = FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT
+      )
+      subtitleContainer?.requestLayout()
     } else {
       pendingRect?.let { applyRect(view, it) }
     }
+    updateSubtitleLayout()
   }
 
   private fun updateTracks(tracks: Tracks) {
@@ -382,9 +587,12 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
         view.setFullscreenButtonState(false)
         audioTracks = emptyList()
         subtitleTracks = emptyList()
+        lastSubtitleText = ""
+        applySubtitleText()
         applyRect(view, rect)
         view.visibility = View.VISIBLE
         view.bringToFront()
+        subtitleContainer?.bringToFront()
         p.stop()
         p.clearMediaItems()
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
@@ -453,6 +661,9 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
       player?.clearMediaItems()
       playerView?.visibility = View.GONE
       playerView?.setFullscreenButtonState(false)
+      lastSubtitleText = ""
+      applySubtitleText()
+      subtitleContainer?.visibility = View.GONE
       fullscreen = false
       currentKey = null
       invoke.resolve()
@@ -537,5 +748,194 @@ class StreamiPlayerPlugin(private val activity: Activity) : Plugin(activity) {
       p.trackSelectionParameters = builder.build()
       invoke.resolve()
     }
+  }
+
+  @Command
+  fun consumeMagnets(invoke: Invoke) {
+    rendererReady = true
+    val payload = JSObject()
+    val magnets = JSArray()
+    for (url in pendingMagnets) {
+      magnets.put(url)
+    }
+    pendingMagnets.clear()
+    payload.put("magnets", magnets)
+    invoke.resolve(payload)
+  }
+
+  @Command
+  fun setSubtitleText(invoke: Invoke) {
+    val text = invoke.getArgs().optString("text", "")
+    activity.runOnUiThread {
+      lastSubtitleText = text
+      ensureSubtitleView()
+      applySubtitleText()
+      invoke.resolve()
+    }
+  }
+
+  @Command
+  fun setSubtitleStyle(invoke: Invoke) {
+    val args = invoke.getArgs()
+    val scale = args.optDouble("scale", 1.0).toFloat().coerceIn(0.5f, 2.5f)
+    val background = args.optDouble("background", 0.55).toFloat().coerceIn(0f, 1f)
+    val position = args.optDouble("position", 10.0).toFloat().coerceIn(0f, 50f)
+    activity.runOnUiThread {
+      subtitleScale = scale
+      subtitleBackground = background
+      subtitlePosition = position
+      ensureSubtitleView()
+      applySubtitleStyle()
+      invoke.resolve()
+    }
+  }
+
+  @Command
+  fun pickLocalVideo(invoke: Invoke) {
+    try {
+      val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "video/*"
+        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*"))
+      }
+      startActivityForResult(invoke, intent, "localVideoPicked")
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Could not open the file picker.")
+    }
+  }
+
+  @ActivityCallback
+  fun localVideoPicked(invoke: Invoke, result: ActivityResult) {
+    if (result.resultCode != Activity.RESULT_OK) {
+      val payload = JSObject()
+      payload.put("canceled", true)
+      invoke.resolve(payload)
+      return
+    }
+    val uri = result.data?.data
+    if (uri == null) {
+      val payload = JSObject()
+      payload.put("canceled", true)
+      invoke.resolve(payload)
+      return
+    }
+    Thread {
+      try {
+        val file = copyPickedVideo(uri)
+        handler.post {
+          val payload = JSObject()
+          payload.put("canceled", false)
+          payload.put("path", file.absolutePath)
+          payload.put("name", file.name)
+          invoke.resolve(payload)
+        }
+      } catch (error: Exception) {
+        handler.post {
+          invoke.reject(error.message ?: "Could not import the selected video.")
+        }
+      }
+    }.start()
+  }
+
+  private fun copyPickedVideo(uri: Uri): File {
+    val resolver = activity.contentResolver
+    var displayName = "video"
+    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+      if (cursor.moveToFirst()) {
+        val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (index >= 0) {
+          val value = cursor.getString(index)
+          if (!value.isNullOrBlank()) displayName = value
+        }
+      }
+    }
+    var safeName = sanitizeFileName(displayName)
+    if (safeName.isBlank()) safeName = "video"
+    if (!hasVideoExtension(safeName)) {
+      val extension = videoExtensionForMime(resolver.getType(uri))
+      if (extension != null) safeName = "$safeName.$extension"
+    }
+    if (!hasVideoExtension(safeName)) {
+      throw IllegalArgumentException("That file is not a supported video.")
+    }
+    val baseDir = activity.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+      ?: File(activity.filesDir, "Movies")
+    val directory = File(baseDir, "Streami")
+    if (!directory.exists() && !directory.mkdirs()) {
+      throw IllegalStateException("Could not create the downloads folder.")
+    }
+    var target = File(directory, safeName)
+    var counter = 1
+    while (target.exists()) {
+      val dot = safeName.lastIndexOf('.')
+      val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+      val extension = if (dot > 0) safeName.substring(dot) else ""
+      target = File(directory, "$stem ($counter)$extension")
+      counter += 1
+    }
+    val temp = File(directory, ".import-${System.currentTimeMillis()}.tmp")
+    try {
+      val input = resolver.openInputStream(uri)
+        ?: throw IllegalStateException("Could not read the selected file.")
+      input.use { source ->
+        FileOutputStream(temp).use { output ->
+          val buffer = ByteArray(1024 * 1024)
+          while (true) {
+            val read = source.read(buffer)
+            if (read < 0) break
+            output.write(buffer, 0, read)
+          }
+        }
+      }
+      if (!temp.renameTo(target)) {
+        temp.copyTo(target, overwrite = true)
+        temp.delete()
+      }
+    } catch (error: Exception) {
+      temp.delete()
+      throw error
+    }
+    return target
+  }
+
+  private fun sanitizeFileName(name: String): String {
+    val base = File(name).name
+    val cleaned = base.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.')
+    if (cleaned.length <= 180) return cleaned
+    val dot = cleaned.lastIndexOf('.')
+    val extension = if (dot > 0 && cleaned.length - dot <= 10) cleaned.substring(dot) else ""
+    return cleaned.substring(0, 180 - extension.length) + extension
+  }
+
+  private fun hasVideoExtension(name: String): Boolean {
+    val extension = name.substringAfterLast('.', "").lowercase()
+    return extension in VIDEO_EXTENSIONS
+  }
+
+  private fun videoExtensionForMime(mime: String?): String? {
+    if (mime.isNullOrBlank()) return null
+    return when (mime.lowercase()) {
+      "video/mp4" -> "mp4"
+      "video/x-matroska" -> "mkv"
+      "video/webm" -> "webm"
+      "video/quicktime" -> "mov"
+      "video/ogg" -> "ogv"
+      "video/x-msvideo" -> "avi"
+      "video/x-ms-wmv" -> "wmv"
+      "video/x-flv" -> "flv"
+      "video/mpeg" -> "mpg"
+      "video/mp2t" -> "ts"
+      "video/3gpp" -> "3gp"
+      "video/3gpp2" -> "3g2"
+      "video/x-ms-asf" -> "wmv"
+      else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.lowercase()
+    }
+  }
+
+  companion object {
+    private val VIDEO_EXTENSIONS = setOf(
+      "mp4", "m4v", "mkv", "webm", "mov", "ogv", "ogm", "avi", "wmv", "flv",
+      "mpg", "mpeg", "ts", "m2ts", "3gp", "3g2", "vob"
+    )
   }
 }

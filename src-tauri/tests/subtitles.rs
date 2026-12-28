@@ -177,6 +177,30 @@ async fn local_subtitles_list_load_download_and_cleanup() -> anyhow::Result<()> 
   )
   .await?;
   assert!(already_vtt.starts_with("WEBVTT"), "vtt: {already_vtt}");
+  let srt_fallback = to_vtt(
+    None,
+    b"1\n00:00:01,000 --> 00:00:02,500\nFallback line\n",
+    "fallback.srt",
+  )
+  .await?;
+  assert!(srt_fallback.starts_with("WEBVTT\n\n"), "vtt: {srt_fallback}");
+  assert!(
+    srt_fallback.contains("00:00:01.000 --> 00:00:02.500"),
+    "vtt: {srt_fallback}"
+  );
+  assert!(srt_fallback.contains("Fallback line"), "vtt: {srt_fallback}");
+  let ass_fallback = to_vtt(
+    None,
+    b"[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\an8}Hello\\NWorld\n",
+    "fallback.ass",
+  )
+  .await?;
+  assert!(ass_fallback.starts_with("WEBVTT\n\n"), "vtt: {ass_fallback}");
+  assert!(
+    ass_fallback.contains("00:00:01.000 --> 00:00:03.500"),
+    "vtt: {ass_fallback}"
+  );
+  assert!(ass_fallback.contains("Hello\nWorld"), "vtt: {ass_fallback}");
 
   let embedded_srt = root.join("embedded.srt");
   std::fs::write(

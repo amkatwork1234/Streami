@@ -23,6 +23,10 @@ impl PlayerHandle {
   async fn call(&self, _command: &str, _payload: Value) -> Result<Value, String> {
     Err("The native player is only available on Android.".to_string())
   }
+
+  pub async fn pick_local_video(&self) -> Result<Value, String> {
+    self.call("pickLocalVideo", json!({})).await
+  }
 }
 
 #[tauri::command]
@@ -107,6 +111,34 @@ async fn select_subtitle(
   state.call("selectSubtitle", json!({ "index": index })).await
 }
 
+#[tauri::command]
+async fn consume_magnets(state: State<'_, PlayerHandle>) -> Result<Value, String> {
+  state.call("consumeMagnets", json!({})).await
+}
+
+#[tauri::command]
+async fn set_subtitle_text(
+  state: State<'_, PlayerHandle>,
+  text: String,
+) -> Result<Value, String> {
+  state.call("setSubtitleText", json!({ "text": text })).await
+}
+
+#[tauri::command]
+async fn set_subtitle_style(
+  state: State<'_, PlayerHandle>,
+  scale: f64,
+  background: f64,
+  position: f64,
+) -> Result<Value, String> {
+  state
+    .call(
+      "setSubtitleStyle",
+      json!({ "scale": scale, "background": background, "position": position }),
+    )
+    .await
+}
+
 pub fn init() -> TauriPlugin<Wry> {
   Builder::new("streami-player")
     .invoke_handler(tauri::generate_handler![
@@ -119,7 +151,10 @@ pub fn init() -> TauriPlugin<Wry> {
       set_rect,
       set_fullscreen,
       select_audio,
-      select_subtitle
+      select_subtitle,
+      consume_magnets,
+      set_subtitle_text,
+      set_subtitle_style
     ])
     .setup(|app, api| {
       #[cfg(target_os = "android")]

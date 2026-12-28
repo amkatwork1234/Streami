@@ -14,6 +14,9 @@ fn main() {
           "set_fullscreen",
           "select_audio",
           "select_subtitle",
+          "consume_magnets",
+          "set_subtitle_text",
+          "set_subtitle_style",
         ])
         .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
     ),

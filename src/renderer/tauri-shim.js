@@ -79,6 +79,29 @@
     }
   }
 
+  const androidMagnetListeners = new Set()
+  window.__streamiAndroidMagnetEvent = (payload) => {
+    const url = typeof payload === 'string' ? payload : payload?.url
+    if (!url) return
+    for (const listener of androidMagnetListeners) {
+      try {
+        listener(url)
+      } catch {}
+    }
+  }
+
+  async function consumeAndroidMagnets () {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const result = await call('plugin:streami-player|consume_magnets')
+      if (result?.ok) {
+        return Array.isArray(result.data?.magnets) ? result.data.magnets : []
+      }
+      if (!/not managed/i.test(result?.error || '')) return []
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    return []
+  }
+
   const androidPlayer = {
     available: platform === 'android',
     load: (options) => call('plugin:streami-player|load', { options: options || {} }),
@@ -99,6 +122,12 @@
     }),
     selectAudio: (index) => call('plugin:streami-player|select_audio', { index }),
     selectSubtitle: (index) => call('plugin:streami-player|select_subtitle', { index }),
+    setSubtitleText: (text) => call('plugin:streami-player|set_subtitle_text', { text: String(text || '') }),
+    setSubtitleStyle: (scale, background, position) => call('plugin:streami-player|set_subtitle_style', {
+      scale,
+      background,
+      position
+    }),
     onEvent: (callback) => {
       if (typeof callback !== 'function') return () => {}
       androidPlayerListeners.add(callback)
@@ -170,6 +199,19 @@
     animeMeta: (id) => call('anime_meta', { id }),
     onState: (callback) => subscribe('state:update', callback),
     onNotice: (callback) => subscribe('notice', callback),
-    onOpenMagnet: (callback) => subscribe('app:open-magnet', callback)
+    onOpenMagnet: (callback) => {
+      const unsubscribe = subscribe('app:open-magnet', callback)
+      if (platform !== 'android' || typeof callback !== 'function') return unsubscribe
+      androidMagnetListeners.add(callback)
+      consumeAndroidMagnets().then((magnets) => {
+        for (const url of magnets) {
+          try { callback(url) } catch {}
+        }
+      }).catch(() => {})
+      return () => {
+        unsubscribe()
+        androidMagnetListeners.delete(callback)
+      }
+    }
   }
 })()

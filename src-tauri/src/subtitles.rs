@@ -646,6 +646,126 @@ async fn run_ffmpeg_pipe(
   }
 }
 
+fn srt_to_vtt(text: &str) -> String {
+  let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+  let mut out = String::from("WEBVTT\n\n");
+  for line in normalized.lines() {
+    if line.contains("-->") {
+      out.push_str(&line.replace(',', "."));
+    } else {
+      out.push_str(line);
+    }
+    out.push('\n');
+  }
+  out
+}
+
+fn ass_time_to_vtt(value: &str) -> Option<String> {
+  let mut parts = value.trim().split(':');
+  let hours = parts.next()?.trim().parse::<u32>().ok()?;
+  let minutes = parts.next()?.trim().parse::<u32>().ok()?;
+  let seconds_part = parts.next()?.trim();
+  let (seconds, fraction) = seconds_part
+    .split_once('.')
+    .or_else(|| seconds_part.split_once(','))?;
+  let seconds = seconds.trim().parse::<u32>().ok()?;
+  let fraction = fraction.trim();
+  let millis = match fraction.len() {
+    0 => 0,
+    1 => fraction.parse::<u32>().ok()? * 100,
+    2 => fraction.parse::<u32>().ok()? * 10,
+    _ => fraction.chars().take(3).collect::<String>().parse::<u32>().ok()?,
+  };
+  Some(format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}"))
+}
+
+fn clean_ass_text(text: &str) -> String {
+  let mut out = String::new();
+  let mut in_braces = false;
+  let mut chars = text.chars().peekable();
+  while let Some(ch) = chars.next() {
+    if in_braces {
+      if ch == '}' {
+        in_braces = false;
+      }
+      continue;
+    }
+    if ch == '{' {
+      in_braces = true;
+      continue;
+    }
+    if ch == '\\' {
+      match chars.peek().copied() {
+        Some('N') | Some('n') => {
+          chars.next();
+          out.push('\n');
+          continue;
+        }
+        Some('h') => {
+          chars.next();
+          out.push(' ');
+          continue;
+        }
+        _ => {}
+      }
+    }
+    out.push(ch);
+  }
+  out.trim().to_string()
+}
+
+fn ass_to_vtt(text: &str) -> String {
+  let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+  let mut out = String::from("WEBVTT\n\n");
+  let mut in_events = false;
+  let mut fields: Vec<String> = Vec::new();
+  for raw in normalized.lines() {
+    let line = raw.trim();
+    if line.starts_with('[') {
+      in_events = line.eq_ignore_ascii_case("[Events]");
+      continue;
+    }
+    if !in_events {
+      continue;
+    }
+    if let Some(rest) = line.strip_prefix("Format:") {
+      fields = rest
+        .split(',')
+        .map(|field| field.trim().to_ascii_lowercase())
+        .collect();
+      continue;
+    }
+    let Some(rest) = line.strip_prefix("Dialogue:") else {
+      continue;
+    };
+    if fields.is_empty() {
+      continue;
+    }
+    let parts: Vec<&str> = rest.splitn(fields.len(), ',').collect();
+    if parts.len() < fields.len() {
+      continue;
+    }
+    let field = |name: &str| {
+      fields
+        .iter()
+        .position(|item| item == name)
+        .and_then(|index| parts.get(index).copied())
+    };
+    let Some(start) = field("start").and_then(ass_time_to_vtt) else {
+      continue;
+    };
+    let Some(end) = field("end").and_then(ass_time_to_vtt) else {
+      continue;
+    };
+    let cue = clean_ass_text(field("text").unwrap_or(""));
+    if cue.is_empty() {
+      continue;
+    }
+    out.push_str(&format!("{start} --> {end}\n{cue}\n\n"));
+  }
+  out
+}
+
 pub async fn to_vtt(
   ffmpeg_path: Option<&Path>,
   bytes: &[u8],
@@ -659,7 +779,13 @@ pub async fn to_vtt(
     }
     return Ok(format!("WEBVTT\n\n{text}"));
   }
-  let ffmpeg_path = ffmpeg_path.ok_or_else(|| anyhow!("ffmpeg is not available."))?;
+  let Some(ffmpeg_path) = ffmpeg_path else {
+    return Ok(if format == "ass" {
+      ass_to_vtt(&text)
+    } else {
+      srt_to_vtt(&text)
+    });
+  };
   let demuxer = if format == "ass" { "ass" } else { "srt" };
   let args = vec![
     "-hide_banner".to_string(),

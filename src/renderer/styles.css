@@ -947,6 +947,7 @@ h1 {
 
 .now-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 18px;
@@ -956,6 +957,7 @@ h1 {
 
 .now-main {
   display: flex;
+  flex: 1 1 260px;
   align-items: center;
   gap: 14px;
   min-width: 0;
@@ -1035,6 +1037,7 @@ h1 {
 
 .now-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   flex: none;
   gap: 8px;
@@ -2093,6 +2096,7 @@ h1 {
 
 .watch-details {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 24px;
@@ -2100,6 +2104,7 @@ h1 {
 }
 
 .watch-copy {
+  flex: 1 1 260px;
   min-width: 0;
 }
 

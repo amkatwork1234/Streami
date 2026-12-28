@@ -22,6 +22,7 @@
     pendingStream: null,
     streamGeneration: 0,
     view: 'discover',
+    viewHistory: [],
     activeStream: null,
     loadedStreamKey: null,
     streamSwitch: null,
@@ -239,6 +240,7 @@
       activeLabel: '',
       activeLanguage: null,
       cues: [],
+      nativeText: '',
       rafId: null,
       userChosen: false,
       autoTried: false
@@ -533,6 +535,8 @@
       if (key === 'stream') setStreamLoader('error', 'Playback failed', message)
       else setLocalLoader('error', 'Playback failed', message)
     })
+    api.androidPlayer.setSubtitleText('').catch(() => {})
+    api.androidPlayer.setSubtitleStyle(subtitleSize(), subtitleBackground(), subtitlePosition(key)).catch(() => {})
     scheduleAndroidPlayerRect()
     return true
   }
@@ -654,6 +658,9 @@
     }
     if (key === 'local' && ['ready', 'playing', 'paused', 'time', 'ended'].includes(type)) {
       updateAndroidRemaining(key)
+    }
+    if (['ready', 'playing', 'paused', 'time', 'ended'].includes(type)) {
+      syncAndroidSubtitle(key)
     }
   }
 
@@ -1037,13 +1044,18 @@
     }
   }
 
-  function setView (next) {
+  function setView (next, { back = false } = {}) {
     if (state.view === next) {
       renderCurrentView()
       return
     }
 
     const previous = state.view
+    const stable = previous === 'discover' || previous === 'library' || previous === 'settings'
+    if (!back && stable && state.viewHistory[state.viewHistory.length - 1] !== previous) {
+      state.viewHistory.push(previous)
+      if (state.viewHistory.length > 20) state.viewHistory.shift()
+    }
     state.view = next
 
     if (document.body.classList.contains('is-player-fullscreen')) setFullscreen(false)
@@ -1082,6 +1094,49 @@
     if (next === 'player') {
       els.playbackZone.scrollIntoView({ behavior: 'instant', block: 'start' })
     }
+  }
+
+  function popViewHistory (fallback) {
+    while (state.viewHistory.length) {
+      const previous = state.viewHistory.pop()
+      if (previous && previous !== state.view) return previous
+    }
+    return fallback
+  }
+
+  function handleAndroidBack () {
+    if (state.modal) {
+      if (!state.modal.busy) closeModal()
+      return true
+    }
+    if (document.body.classList.contains('is-player-fullscreen')) {
+      setFullscreen(false)
+      return true
+    }
+    if (state.view === 'watch') {
+      closeLocalPlayback({ release: true })
+      setView(popViewHistory('library'), { back: true })
+      return true
+    }
+    if (state.view === 'player') {
+      closeActiveStream({ silent: true, skipRender: true })
+      setView(popViewHistory('discover'), { back: true })
+      return true
+    }
+    if (state.view === 'discover' && state.discover.selected) {
+      closeDiscoverTitle()
+      return true
+    }
+    const previous = popViewHistory(null)
+    if (previous) {
+      setView(previous, { back: true })
+      return true
+    }
+    if (state.view === 'library' || state.view === 'settings') {
+      setView('discover', { back: true })
+      return true
+    }
+    return false
   }
 
   // Snapshots arrive every 1 s while a torrent is busy (4 s when idle).
@@ -3037,6 +3092,8 @@
     entry.activeVtt = null
     entry.activeLabel = ''
     entry.activeLanguage = null
+    entry.nativeText = ''
+    if (androidPlayerActive(key)) api.androidPlayer.setSubtitleText('').catch(() => {})
     const overlay = subtitleOverlay(key)
     if (overlay) overlay.textContent = ''
   }
@@ -3051,11 +3108,6 @@
     resetSubtitles(key)
     const entry = state.subtitles[key]
     entry.target = target
-    if (androidPlayerAvailable()) {
-      entry.loading = false
-      renderSubtitleBar(key)
-      return
-    }
     entry.loading = true
     refreshSubtitleControls()
     renderSubtitleBar(key)
@@ -3258,6 +3310,32 @@
     return key === 'stream' ? els.streamSubtitleOverlay : els.localSubtitleOverlay
   }
 
+  function syncAndroidSubtitleStyle (key) {
+    if (!androidPlayerActive(key)) return
+    api.androidPlayer.setSubtitleStyle(subtitleSize(), subtitleBackground(), subtitlePosition(key)).catch(() => {})
+  }
+
+  function androidSubtitleText (key) {
+    const entry = state.subtitles[key]
+    if (!entry || !entry.cues.length) return ''
+    const time = Math.max(0, state.androidPlayer.position || 0) - subtitleSync(key)
+    for (const cue of entry.cues) {
+      if (cue.start > time) break
+      if (time <= cue.end) return cue.text
+    }
+    return ''
+  }
+
+  function syncAndroidSubtitle (key) {
+    if (!androidPlayerActive(key)) return
+    const entry = state.subtitles[key]
+    if (!entry) return
+    const text = androidSubtitleText(key)
+    if (entry.nativeText === text) return
+    entry.nativeText = text
+    api.androidPlayer.setSubtitleText(text).catch(() => {})
+  }
+
   function refreshSubtitleControls () {
     const root = document.documentElement.style
     root.setProperty('--subtitle-scale', String(subtitleSize()))
@@ -3279,6 +3357,10 @@
 
     if (els.streamSubtitleOverlay) els.streamSubtitleOverlay.style.bottom = `${streamPosition}%`
     if (els.localSubtitleOverlay) els.localSubtitleOverlay.style.bottom = `${subtitlePosition('local')}%`
+    syncAndroidSubtitleStyle('stream')
+    syncAndroidSubtitleStyle('local')
+    syncAndroidSubtitle('stream')
+    syncAndroidSubtitle('local')
   }
 
   function parseVtt (text) {
@@ -3320,6 +3402,10 @@
     const entry = state.subtitles[key]
     const overlay = subtitleOverlay(key)
     if (!entry || !overlay) return
+    if (androidPlayerActive(key)) {
+      syncAndroidSubtitle(key)
+      return
+    }
 
     if (entry.cues.length === 0) {
       if (overlay.textContent) overlay.textContent = ''
@@ -3358,6 +3444,7 @@
     entry.activeLabel = label || 'subtitle'
     entry.activeLanguage = language || null
     entry.cues = parseVtt(vtt)
+    if (androidPlayerActive(key)) api.androidPlayer.selectSubtitle(-1).catch(() => {})
     updateSubtitleOverlay(key)
   }
 
@@ -5538,6 +5625,7 @@
     syncPictureInPictureButtons()
     bindDropEvents()
     api?.androidPlayer?.onEvent(handleAndroidPlayerEvent)
+    window.__streamiAndroidBack = handleAndroidBack
     window.addEventListener('resize', scheduleAndroidPlayerRect)
     window.visualViewport?.addEventListener('resize', scheduleAndroidPlayerRect)
     els.main?.addEventListener('scroll', scheduleAndroidPlayerRect, { passive: true })
@@ -5575,12 +5663,27 @@
       syncFullscreen(Boolean(isFullscreen || document.fullscreenElement))
     })
 
+    let lastError = null
     try {
-      const snapshot = await invoke('getState')
-      applySnapshot(snapshot)
-      ensureDiscoverLoaded()
-    } catch (error) {
-      showToast(error.message || 'Streami could not load your Library.', 'error')
+      // The WebView can finish loading before the Rust setup hook has managed
+      // AppState, especially in release builds. Retry briefly instead of
+      // leaving the UI without a snapshot.
+      for (let attempt = 0; attempt < 100 && !state.snapshot; attempt++) {
+        try {
+          const snapshot = await invoke('getState')
+          applySnapshot(snapshot)
+          break
+        } catch (error) {
+          lastError = error
+          if (!/not managed/i.test(error?.message || '')) break
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+      }
+      if (state.snapshot) {
+        ensureDiscoverLoaded()
+      } else {
+        showToast(lastError?.message || 'Streami could not load your Library.', 'error')
+      }
     } finally {
       hideBoot()
     }
