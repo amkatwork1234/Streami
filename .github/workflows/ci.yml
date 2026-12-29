@@ -38,8 +38,26 @@ jobs:
         run: |
           node --check src/renderer/tauri-shim.js
           node --check src/renderer/app.js
+      - name: Ensure ffmpeg is executable
+        run: chmod +x vendor/ffmpeg/linux-x64/ffmpeg
+      - name: Verify native WebRTC dependency
+        run: |
+          node -e "import('node-datachannel').then(() => console.log('node-datachannel ok'))" || npm rebuild node-datachannel
       - name: Smoke test
-        run: npm test
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee smoke.log
+      - name: Publish smoke failure
+        if: failure()
+        run: |
+          if [ -f smoke.log ]; then
+            {
+              echo '### Smoke test output'
+              echo '```'
+              tail -n 200 smoke.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Rust check
         run: cargo check --manifest-path src-tauri/Cargo.toml
       - name: Rust tests
@@ -55,11 +73,11 @@ jobs:
           node-version: 22
       - name: Check version alignment
         run: node scripts/check-versions.mjs
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
       - name: Install Android SDK packages
         run: |
           yes | sdkmanager --licenses >/dev/null
