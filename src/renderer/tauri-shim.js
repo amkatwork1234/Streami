@@ -216,10 +216,11 @@
     addLocalVideo: () => call('add_local_video'),
     addLocalFolder: () => call('add_local_folder'),
     getLibraryMediaInfo: (id, options) => call('get_library_media_info', { id, options: options || null }),
-    setPlaybackProgress: (target, position, duration) => call('set_playback_progress', {
+    setPlaybackProgress: (target, position, duration, immediate) => call('set_playback_progress', {
       target,
       position,
-      duration: duration == null ? null : duration
+      duration: duration == null ? null : duration,
+      immediate: Boolean(immediate)
     }),
     onFullscreen: (callback) => subscribe('window:fullscreen', callback),
     catalogList: (mediaType, catalogId, genre) => call('catalog_list', { mediaType, catalogId, genre }),

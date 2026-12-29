@@ -6,8 +6,12 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::http::TtlCache;
+
 const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
 const TORRENTIO_BASE: &str = "https://torrentio.strem.fun";
+const RESPONSE_CACHE_TTL: Duration = Duration::from_secs(300);
+const RESPONSE_CACHE_MAX_ENTRIES: usize = 256;
 
 pub(crate) fn cinemeta_base() -> String {
   std::env::var("STREAMI_CINEMETA_BASE").unwrap_or_else(|_| CINEMETA_BASE.to_string())
@@ -33,7 +37,19 @@ fn client() -> &'static reqwest::Client {
   })
 }
 
+pub(crate) fn response_cache() -> &'static TtlCache {
+  static CACHE: OnceLock<TtlCache> = OnceLock::new();
+  CACHE.get_or_init(|| TtlCache::new(RESPONSE_CACHE_TTL, RESPONSE_CACHE_MAX_ENTRIES))
+}
+
+pub fn clear_response_cache() {
+  response_cache().clear();
+}
+
 pub(crate) async fn fetch_json(url: &str) -> Result<Value, String> {
+  if let Some(value) = response_cache().get(url) {
+    return Ok(value);
+  }
   let response = client()
     .get(url)
     .header("accept", "application/json")
@@ -51,10 +67,12 @@ pub(crate) async fn fetch_json(url: &str) -> Result<Value, String> {
   if !status.is_success() {
     return Err(format!("The service answered with HTTP {}.", status.as_u16()));
   }
-  response
+  let value = response
     .json::<Value>()
     .await
-    .map_err(|error| format!("The catalog service sent an invalid response: {error}"))
+    .map_err(|error| format!("The catalog service sent an invalid response: {error}"))?;
+  response_cache().insert(url.to_string(), value.clone());
+  Ok(value)
 }
 
 pub(crate) fn encode_component(value: &str) -> String {
@@ -513,4 +531,39 @@ pub async fn streams(video_id: &str) -> Result<Value, String> {
     right.cmp(&left)
   });
   Ok(Value::Array(options))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::Arc;
+
+  use axum::extract::State;
+  use axum::routing::get;
+  use axum::{Json, Router};
+
+  async fn mock_json(State(hits): State<Arc<AtomicUsize>>) -> Json<Value> {
+    hits.fetch_add(1, Ordering::SeqCst);
+    Json(json!({ "ok": true }))
+  }
+
+  #[tokio::test]
+  async fn fetch_json_caches_successful_responses() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+      .route("/data.json", get(mock_json))
+      .with_state(hits.clone());
+    let server = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{address}/data.json");
+    let first = fetch_json(&url).await.unwrap();
+    let second = fetch_json(&url).await.unwrap();
+    assert_eq!(first, second);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.abort();
+  }
 }

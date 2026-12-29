@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail};
 use regex::Regex;
@@ -11,9 +12,9 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
   AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode, ListenerOptions,
-  Magnet, ManagedTorrent, Session, SessionOptions,
+  Magnet, ManagedTorrent, Session, SessionOptions, TorrentStats,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -26,6 +27,9 @@ pub use crate::library::{Entity, Playback};
 
 const MAX_SNAPSHOT_FILES: usize = 500;
 const QUEUE_READY_GRACE_SECONDS: i64 = 15;
+const PROGRESS_SAVE_THROTTLE_SECONDS: u64 = 15;
+const PROBE_SAVE_THROTTLE_SECONDS: u64 = 2;
+const LIBRARY_EXISTS_TTL_SECONDS: u64 = 3;
 
 fn download_limit_bps(kbps: u32) -> Option<NonZeroU32> {
   if kbps == 0 {
@@ -78,10 +82,113 @@ pub struct CacheClearOptions {
 }
 
 #[derive(Clone)]
+struct CachedFile {
+  name: String,
+  path: String,
+  length: u64,
+  mime: String,
+  is_video: bool,
+  is_audio: bool,
+  can_stream: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedStateRef<'a> {
+  version: u32,
+  downloads: &'a [DownloadRecord],
+  library: &'a [LibraryEntry],
+  stream_progress: &'a HashMap<String, Playback>,
+  saved_titles: &'a [Value],
+}
+
+#[derive(Clone)]
 pub struct TorrentEntry {
   pub handle: Arc<ManagedTorrent>,
   pub added_at: String,
   pub entity: Option<Entity>,
+  files_cache: Arc<OnceLock<Vec<CachedFile>>>,
+}
+
+fn cached_files_for<'a>(entry: &'a TorrentEntry, download_dir: &Path) -> Option<&'a Vec<CachedFile>> {
+  if let Some(files) = entry.files_cache.get() {
+    return Some(files);
+  }
+  let output_folder = entry.handle.output_folder();
+  let files = entry
+    .handle
+    .with_metadata(|metadata| {
+      metadata
+        .file_infos
+        .iter()
+        .map(|file| {
+          let path = file.relative_filename.clone();
+          let path_text = path.to_string_lossy().replace('\\', "/");
+          let relative_path = library::file_relative_path(&output_folder, download_dir, &path)
+            .unwrap_or_else(|| path_text.clone());
+          let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| path_text.clone());
+          CachedFile {
+            mime: ffmpeg::guess_mime(&name),
+            is_video: ffmpeg::is_video_file(&name),
+            is_audio: ffmpeg::is_audio_file(&name),
+            can_stream: ffmpeg::is_streamable_video(&name),
+            name,
+            path: relative_path,
+            length: file.len,
+          }
+        })
+        .collect()
+    })
+    .ok()?;
+  let _ = entry.files_cache.set(files);
+  entry.files_cache.get()
+}
+
+struct ExistenceCache {
+  ttl: Duration,
+  entries: Mutex<HashMap<PathBuf, (bool, Instant)>>,
+}
+
+impl ExistenceCache {
+  fn new(ttl: Duration) -> Self {
+    Self {
+      ttl,
+      entries: Mutex::new(HashMap::new()),
+    }
+  }
+
+  fn get_or_check(&self, path: &Path) -> bool {
+    {
+      let entries = lock(&self.entries);
+      if let Some((exists, checked_at)) = entries.get(path) {
+        if checked_at.elapsed() < self.ttl {
+          return *exists;
+        }
+      }
+    }
+    let exists = path.is_file();
+    let mut entries = lock(&self.entries);
+    if entries.len() >= 256 {
+      entries.retain(|_, (_, checked_at)| checked_at.elapsed() < self.ttl);
+      if entries.len() >= 1024 {
+        entries.clear();
+      }
+    }
+    entries.insert(path.to_path_buf(), (exists, Instant::now()));
+    exists
+  }
+
+  fn invalidate(&self, path: &Path) {
+    lock(&self.entries).remove(path);
+  }
+
+  fn clear(&self) {
+    lock(&self.entries).clear();
+  }
 }
 
 pub struct AppState {
@@ -100,6 +207,12 @@ pub struct AppState {
   pub hardware_encoder_cache: OnceCell<Option<ffmpeg::HardwareEncoder>>,
   pub download_lock: AsyncMutex<()>,
   pub finalizing: Mutex<HashSet<String>>,
+  last_snapshot: Mutex<Option<Arc<Value>>>,
+  last_progress_save: Mutex<Option<Instant>>,
+  probe_cache_dirty: AtomicBool,
+  probe_cache_generation: AtomicU64,
+  last_probe_save: Mutex<Option<Instant>>,
+  file_exists_cache: ExistenceCache,
   pub token: String,
   pub media_base: String,
   pub download_dir: PathBuf,
@@ -307,6 +420,12 @@ impl AppState {
       hardware_encoder_cache: OnceCell::new(),
       download_lock: AsyncMutex::new(()),
       finalizing: Mutex::new(HashSet::new()),
+      last_snapshot: Mutex::new(None),
+      last_progress_save: Mutex::new(None),
+      probe_cache_dirty: AtomicBool::new(false),
+      probe_cache_generation: AtomicU64::new(0),
+      last_probe_save: Mutex::new(None),
+      file_exists_cache: ExistenceCache::new(Duration::from_secs(LIBRARY_EXISTS_TTL_SECONDS)),
       token,
       media_base,
       download_dir,
@@ -319,25 +438,122 @@ impl AppState {
 
   pub fn save_state(&self) {
     let _guard = lock(&self.save_lock);
-    let mut persisted = lock(&self.state).clone();
-    persisted.stream_progress = lock(&self.progress).clone();
-    if let Err(error) = persisted.save(&self.data_dir) {
-      eprintln!("[streami] could not save state: {error}");
+    let stream_progress = lock(&self.progress).clone();
+    let text = {
+      let state = lock(&self.state);
+      let snapshot = PersistedStateRef {
+        version: state.version,
+        downloads: &state.downloads,
+        library: &state.library,
+        stream_progress: &stream_progress,
+        saved_titles: &state.saved_titles,
+      };
+      serde_json::to_string_pretty(&snapshot)
+    };
+    let text = match text {
+      Ok(text) => text,
+      Err(error) => {
+        eprintln!("[streami] could not serialize state: {error}");
+        return;
+      }
+    };
+    let _ = std::fs::create_dir_all(&self.data_dir);
+    let temp = self.data_dir.join(format!("state.json.{}.tmp", std::process::id()));
+    if let Err(error) = std::fs::write(&temp, text) {
+      eprintln!("[streami] could not write state: {error}");
+      return;
     }
+    if let Err(error) = std::fs::rename(&temp, self.data_dir.join("state.json")) {
+      eprintln!("[streami] could not save state: {error}");
+      return;
+    }
+    *lock(&self.last_progress_save) = Some(Instant::now());
   }
 
-  fn save_probe_cache(&self, probes: &HashMap<String, Probe>) {
+  fn save_progress_state(&self, immediate: bool) {
+    if !immediate {
+      let last = lock(&self.last_progress_save);
+      if last
+        .map(|value| value.elapsed() < Duration::from_secs(PROGRESS_SAVE_THROTTLE_SECONDS))
+        .unwrap_or(false)
+      {
+        return;
+      }
+    }
+    self.save_state();
+  }
+
+  fn probe_save_due(&self) -> bool {
+    lock(&self.last_probe_save)
+      .map(|last| last.elapsed() >= Duration::from_secs(PROBE_SAVE_THROTTLE_SECONDS))
+      .unwrap_or(true)
+  }
+
+  fn write_probe_cache_text(&self, text: String, generation: u64) {
     let _guard = lock(&self.probe_save_lock);
     let path = self.data_dir.join("probe-cache.json");
     let temp = self
       .data_dir
       .join(format!("probe-cache.json.{}.tmp", std::process::id()));
-    let Ok(text) = serde_json::to_string(probes) else {
-      return;
-    };
-    if std::fs::write(&temp, text).is_ok() {
-      let _ = std::fs::rename(&temp, &path);
+    let written = std::fs::write(&temp, text).is_ok() && std::fs::rename(&temp, &path).is_ok();
+    if written {
+      *lock(&self.last_probe_save) = Some(Instant::now());
+      if self.probe_cache_generation.load(Ordering::SeqCst) == generation {
+        self.probe_cache_dirty.store(false, Ordering::SeqCst);
+      }
     }
+  }
+
+  async fn persist_probe_cache(&self, force: bool) {
+    if !force && !self.probe_save_due() {
+      return;
+    }
+    let (text, generation) = {
+      let probes = self.probes.lock().await;
+      (
+        serde_json::to_string(&*probes).ok(),
+        self.probe_cache_generation.load(Ordering::SeqCst),
+      )
+    };
+    if let Some(text) = text {
+      self.write_probe_cache_text(text, generation);
+    }
+  }
+
+  pub async fn flush_probe_cache_if_dirty(&self) {
+    if !self.probe_cache_dirty.load(Ordering::SeqCst) {
+      return;
+    }
+    self.persist_probe_cache(false).await;
+  }
+
+  pub async fn flush_probe_cache(&self) {
+    self.persist_probe_cache(true).await;
+  }
+
+  pub fn flush_probe_cache_blocking(&self) {
+    if !self.probe_cache_dirty.load(Ordering::SeqCst) {
+      return;
+    }
+    if let Ok(probes) = self.probes.try_lock() {
+      if let Ok(text) = serde_json::to_string(&*probes) {
+        let generation = self.probe_cache_generation.load(Ordering::SeqCst);
+        self.write_probe_cache_text(text, generation);
+      }
+    }
+  }
+
+  async fn mutate_probe_cache<F>(&self, mutate: F)
+  where
+    F: FnOnce(&mut HashMap<String, Probe>),
+  {
+    {
+      let mut probes = self.probes.lock().await;
+      mutate(&mut probes);
+      self.probe_cache_generation.fetch_add(1, Ordering::SeqCst);
+      self.probe_cache_dirty.store(true, Ordering::SeqCst);
+    }
+    self.persist_probe_cache(true).await;
   }
 
   pub fn emit_notice(&self, kind: &str, message: &str) {
@@ -574,10 +790,22 @@ impl AppState {
       lock(&self.subtitle_cache).clear();
     }
     if clear_probe {
-      self.probes.lock().await.clear();
+      let generation = {
+        let mut probes = self.probes.lock().await;
+        probes.clear();
+        let generation = self.probe_cache_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.probe_cache_dirty.store(false, Ordering::SeqCst);
+        generation
+      };
       lock(&self.online_subtitles).clear();
-      let _guard = lock(&self.probe_save_lock);
-      let _ = std::fs::remove_file(self.data_dir.join("probe-cache.json"));
+      {
+        let _guard = lock(&self.probe_save_lock);
+        let _ = std::fs::remove_file(self.data_dir.join("probe-cache.json"));
+        *lock(&self.last_probe_save) = None;
+        if self.probe_cache_generation.load(Ordering::SeqCst) != generation {
+          self.probe_cache_dirty.store(true, Ordering::SeqCst);
+        }
+      }
     }
     if target == "all" {
       if let Ok(entries) = std::fs::read_dir(self.download_dir.join(".streami").join("thumbnails")) {
@@ -612,13 +840,41 @@ impl AppState {
           .map(|(hash, entry)| (hash.clone(), entry.clone()))
           .collect()
       };
+      let mut removed_hashes = Vec::new();
       for (hash, entry) in candidates {
         lock(&self.torrents).remove(&hash);
+        lock(&self.progress).retain(|key, _| !key.starts_with(&format!("{hash}:")));
+        let sidecars = lock(&self.sidecar_subtitles)
+          .remove(&hash)
+          .unwrap_or_default();
+        for sidecar in sidecars {
+          let _ = std::fs::remove_file(sidecar);
+        }
+        let online_prefix = format!("torrent:{hash}:");
+        lock(&self.online_subtitles).retain(|key, _| !key.starts_with(&online_prefix));
+        let cache_prefix = format!(
+          "{}{}",
+          entry.handle.output_folder().to_string_lossy(),
+          std::path::MAIN_SEPARATOR
+        );
+        lock(&self.subtitle_cache).retain(|key, _| !key.starts_with(&cache_prefix));
+        removed_hashes.push(hash);
         if let Ok(session) = self.session().await {
           let _ = session
             .delete(TorrentIdOrHash::Hash(entry.handle.info_hash()), true)
             .await;
         }
+      }
+      if !removed_hashes.is_empty() {
+        self
+          .mutate_probe_cache(|probes| {
+            probes.retain(|key, _| {
+              !removed_hashes
+                .iter()
+                .any(|hash| key.starts_with(&format!("torrent:{hash}:")))
+            });
+          })
+          .await;
       }
     }
     self.emit_snapshot();
@@ -715,6 +971,7 @@ impl AppState {
         handle,
         added_at,
         entity,
+        files_cache: Arc::new(OnceLock::new()),
       },
     );
     self.emit_snapshot();
@@ -772,6 +1029,7 @@ impl AppState {
         handle,
         added_at,
         entity,
+        files_cache: Arc::new(OnceLock::new()),
       },
     );
     self.emit_snapshot();
@@ -789,7 +1047,10 @@ impl AppState {
 
   pub fn torrent_files(&self, info_hash: &str) -> anyhow::Result<Value> {
     let entry = self.get_entry(info_hash)?;
-    let files = self.files_for(info_hash, &entry.handle, None);
+    let stats = entry.handle.stats();
+    let progress = lock(&self.progress);
+    let library_playback = self.library_playback_for(info_hash);
+    let files = self.files_for_entry(info_hash, &entry, None, &stats, &progress, Some(&library_playback));
     let total = files.len();
     Ok(json!({
       "files": files,
@@ -934,12 +1195,15 @@ impl AppState {
     let ffmpeg = self.ffmpeg.clone()?;
     let probe = ffmpeg::probe(&ffmpeg, input, timeout).await;
     if let Some(value) = &probe {
-      let snapshot = {
+      {
         let mut probes = self.probes.lock().await;
         probes.insert(cache_key.to_string(), value.clone());
-        probes.clone()
-      };
-      self.save_probe_cache(&snapshot);
+        self.probe_cache_generation.fetch_add(1, Ordering::SeqCst);
+        self.probe_cache_dirty.store(true, Ordering::SeqCst);
+      }
+      if self.probe_save_due() {
+        self.persist_probe_cache(true).await;
+      }
     }
     probe
   }
@@ -964,7 +1228,13 @@ impl AppState {
       })
   }
 
-  pub fn set_playback_progress(&self, target: &Value, position: f64, duration: Option<f64>) -> Value {
+  pub fn set_playback_progress(
+    &self,
+    target: &Value,
+    position: f64,
+    duration: Option<f64>,
+    immediate: bool,
+  ) -> Value {
     if !position.is_finite() || position < 0.0 {
       return json!({ "saved": false });
     }
@@ -997,7 +1267,7 @@ impl AppState {
           "duration": entry.duration,
         })
       };
-      self.save_state();
+      self.save_progress_state(immediate || clear);
       self.emit_snapshot();
       return result;
     }
@@ -1023,6 +1293,7 @@ impl AppState {
           &json!({ "kind": "library", "id": id }),
           position,
           duration,
+          immediate,
         );
       }
       let key = format!("{hash}:{index}");
@@ -1047,7 +1318,7 @@ impl AppState {
           "duration": safe_duration,
         })
       };
-      self.save_state();
+      self.save_progress_state(immediate || clear);
       self.emit_snapshot();
       return result;
     }
@@ -1069,6 +1340,20 @@ impl AppState {
         state.downloads.len() != before
       };
       if had_download {
+        let has_library = lock(&self.state)
+          .library
+          .iter()
+          .any(|entry| entry.info_hash == info_hash);
+        if !has_library {
+          lock(&self.progress).retain(|key, _| !key.starts_with(&format!("{info_hash}:")));
+          let online_prefix = format!("torrent:{info_hash}:");
+          lock(&self.online_subtitles).retain(|key, _| !key.starts_with(&online_prefix));
+          self
+            .mutate_probe_cache(|probes| {
+              probes.retain(|key, _| !key.starts_with(&online_prefix));
+            })
+            .await;
+        }
         self.save_state();
         self.emit_snapshot();
       }
@@ -1084,6 +1369,7 @@ impl AppState {
       state.downloads.retain(|download| download.info_hash != info_hash);
       state.downloads.len() != before
     };
+    let output_folder = entry.handle.output_folder();
     if !has_library {
       lock(&self.progress).retain(|key, _| !key.starts_with(&format!("{info_hash}:")));
     }
@@ -1109,6 +1395,19 @@ impl AppState {
       for sidecar in sidecars {
         let _ = std::fs::remove_file(sidecar);
       }
+      let cache_prefix = format!(
+        "{}{}",
+        output_folder.to_string_lossy(),
+        std::path::MAIN_SEPARATOR
+      );
+      lock(&self.subtitle_cache).retain(|key, _| !key.starts_with(&cache_prefix));
+      let online_prefix = format!("torrent:{info_hash}:");
+      lock(&self.online_subtitles).retain(|key, _| !key.starts_with(&online_prefix));
+      self
+        .mutate_probe_cache(|probes| {
+          probes.retain(|key, _| !key.starts_with(&online_prefix));
+        })
+        .await;
     }
     self.emit_snapshot();
     self.pump_downloads_locked().await;
@@ -1160,6 +1459,7 @@ impl AppState {
               handle,
               added_at: record.started_at.clone(),
               entity: record.entity.clone(),
+              files_cache: Arc::new(OnceLock::new()),
             },
           );
           let mut state = lock(&self.state);
@@ -1658,21 +1958,14 @@ impl AppState {
         self.set_download_error(&record.info_hash, &error);
         continue;
       }
-      let file_lengths = match entry.handle.with_metadata(|metadata| {
-        metadata
-          .file_infos
-          .iter()
-          .map(|file| file.len)
-          .collect::<Vec<_>>()
-      }) {
-        Ok(lengths) => lengths,
-        Err(_) => continue,
+      let Some(files) = cached_files_for(&entry, &self.download_dir) else {
+        continue;
       };
       if record.file_indices.is_empty() {
         continue;
       }
       let all_done = record.file_indices.iter().all(|&index| {
-        let length = file_lengths.get(index).copied().unwrap_or(0);
+        let length = files.get(index).map(|file| file.length).unwrap_or(0);
         length == 0 || stats.file_progress.get(index).copied().unwrap_or(0) >= length
       });
       if !all_done {
@@ -1874,6 +2167,7 @@ impl AppState {
         progress.remove(&format!("{}:{}", library_entry.info_hash, library_entry.file_index));
       }
     }
+    self.file_exists_cache.clear();
     self.save_state();
 
     lock(&self.torrents).remove(info_hash);
@@ -1916,6 +2210,7 @@ impl AppState {
       for item in entries.flatten() {
         let name = item.file_name().to_string_lossy().to_string();
         if name.starts_with(&format!("{safe_id}.")) {
+          self.file_exists_cache.invalidate(&item.path());
           return Some(format!(".streami/posters/{name}"));
         }
       }
@@ -1957,7 +2252,9 @@ impl AppState {
     }
     std::fs::create_dir_all(&directory).ok()?;
     let file_name = format!("{safe_id}{extension}");
-    std::fs::write(directory.join(&file_name), &bytes).ok()?;
+    let poster_path = directory.join(&file_name);
+    std::fs::write(&poster_path, &bytes).ok()?;
+    self.file_exists_cache.invalidate(&poster_path);
     Some(format!(".streami/posters/{file_name}"))
   }
 
@@ -2090,6 +2387,7 @@ impl AppState {
         "existing": true,
       });
       drop(state);
+      self.file_exists_cache.invalidate(&absolute);
       self.save_state();
       self.emit_snapshot();
       return Ok(result);
@@ -2124,6 +2422,7 @@ impl AppState {
     });
     state.library.push(entry);
     drop(state);
+    self.file_exists_cache.invalidate(&absolute);
     self.save_state();
     self.emit_snapshot();
     Ok(result)
@@ -2214,6 +2513,7 @@ impl AppState {
       }
     }
     if !added.is_empty() {
+      self.file_exists_cache.clear();
       self.save_state();
       self.emit_snapshot();
     }
@@ -2321,14 +2621,18 @@ impl AppState {
       for paths in sidecars.values_mut() {
         paths.retain(|path| !path.to_string_lossy().starts_with(&old_prefix));
       }
+      sidecars.retain(|_, paths| !paths.is_empty());
     }
-    let probe_snapshot = {
-      let mut probes = self.probes.lock().await;
-      let prefix = format!("local:{}:", entry.id);
-      probes.retain(|key, _| !key.starts_with(&prefix));
-      probes.clone()
-    };
-    self.save_probe_cache(&probe_snapshot);
+    let library_key = format!("library:{}", entry.id);
+    let torrent_key = format!("torrent:{}:{}", entry.info_hash, entry.file_index);
+    lock(&self.online_subtitles).retain(|key, _| key != &library_key && key != &torrent_key);
+    self
+      .mutate_probe_cache(|probes| {
+        let prefix = format!("local:{}:", entry.id);
+        probes.retain(|key, _| !key.starts_with(&prefix) && key != &torrent_key);
+      })
+      .await;
+    self.file_exists_cache.clear();
     self.save_state();
     self.emit_snapshot();
     Ok(json!({
@@ -2611,6 +2915,14 @@ impl AppState {
   }
 
   pub async fn match_library_metadata(&self, id: &str) -> anyhow::Result<Value> {
+    self.match_library_metadata_inner(id, true).await
+  }
+
+  async fn match_library_metadata_inner(
+    &self,
+    id: &str,
+    flush_probe: bool,
+  ) -> anyhow::Result<Value> {
     let entry = self
       .library_entry(id)
       .ok_or_else(|| anyhow!("This item is no longer in your Library."))?;
@@ -2632,7 +2944,11 @@ impl AppState {
     }
     let candidate =
       best.ok_or_else(|| anyhow!("No metadata match found for \"{}\".", parsed.title))?;
-    self.apply_metadata_candidate(&entry.id, &candidate).await
+    let result = self.apply_metadata_candidate(&entry.id, &candidate).await;
+    if flush_probe {
+      self.flush_probe_cache().await;
+    }
+    result
   }
 
   pub async fn library_metadata_candidates(&self, id: &str) -> anyhow::Result<Value> {
@@ -2656,7 +2972,9 @@ impl AppState {
     id: &str,
     candidate: &Value,
   ) -> anyhow::Result<Value> {
-    self.apply_metadata_candidate(id, candidate).await
+    let result = self.apply_metadata_candidate(id, candidate).await;
+    self.flush_probe_cache().await;
+    result
   }
 
   pub fn clear_library_metadata(&self, id: &str) -> anyhow::Result<Value> {
@@ -2708,6 +3026,7 @@ impl AppState {
         }
       }
     }
+    self.file_exists_cache.clear();
     self.save_state();
     self.emit_snapshot();
     let updated = self
@@ -2739,8 +3058,9 @@ impl AppState {
       if !still_unmatched {
         continue;
       }
-      let _ = self.match_library_metadata(id).await;
+      let _ = self.match_library_metadata_inner(id, false).await;
     }
+    self.flush_probe_cache().await;
     let matched = ids
       .iter()
       .filter(|id| {
@@ -2772,13 +3092,56 @@ impl AppState {
       .iter()
       .map(|entry| self.library_snapshot(entry))
       .collect();
+    let mut library_playback_by_hash: HashMap<String, HashMap<usize, Playback>> = HashMap::new();
+    for entry in &library {
+      let Some(position) = entry.progress.filter(|value| value.is_finite() && *value > 0.0) else {
+        continue;
+      };
+      library_playback_by_hash
+        .entry(entry.info_hash.clone())
+        .or_default()
+        .insert(
+          entry.file_index,
+          Playback {
+            position,
+            duration: entry.duration,
+            updated_at: entry.last_played_at.clone().unwrap_or_default(),
+          },
+        );
+    }
     let entries: Vec<(String, TorrentEntry)> = lock(&self.torrents)
       .iter()
       .map(|(hash, entry)| (hash.clone(), entry.clone()))
       .collect();
+    let progress: HashMap<String, Playback> = {
+      let progress = lock(&self.progress);
+      if progress.is_empty() || entries.is_empty() {
+        HashMap::new()
+      } else {
+        let hashes: HashSet<&str> = entries.iter().map(|(hash, _)| hash.as_str()).collect();
+        progress
+          .iter()
+          .filter(|(key, _)| {
+            key.split(':')
+              .next()
+              .map(|hash| hashes.contains(hash))
+              .unwrap_or(false)
+          })
+          .map(|(key, value)| (key.clone(), value.clone()))
+          .collect()
+      }
+    };
     let mut torrents: Vec<Value> = entries
       .into_iter()
-      .map(|(hash, entry)| self.torrent_snapshot(&hash, &entry, &downloads))
+      .map(|(hash, entry)| {
+        self.torrent_snapshot(
+          &hash,
+          &entry,
+          &downloads,
+          &progress,
+          &library_playback_by_hash,
+        )
+      })
       .collect();
     torrents.sort_by(|left, right| {
       let left = left.get("addedAt").and_then(|value| value.as_str()).unwrap_or("");
@@ -2799,14 +3162,46 @@ impl AppState {
   }
 
   pub fn emit_snapshot(&self) {
-    if let Some(handle) = &self.app_handle {
-      let _ = handle.emit("state:update", self.snapshot());
+    let Some(handle) = &self.app_handle else {
+      return;
+    };
+    let snapshot = Arc::new(self.snapshot());
+    {
+      let mut last = lock(&self.last_snapshot);
+      if last.as_deref() == Some(snapshot.as_ref()) {
+        return;
+      }
+      *last = Some(snapshot.clone());
     }
+    let _ = handle.emit("state:update", snapshot.as_ref());
+  }
+
+  pub fn has_active_work(&self) -> bool {
+    let active_downloads = lock(&self.state)
+      .downloads
+      .iter()
+      .any(|download| download.status == "downloading" || download.status == "queued");
+    if active_downloads {
+      return true;
+    }
+    let torrents = lock(&self.torrents);
+    torrents.values().any(|entry| {
+      let stats = entry.handle.stats();
+      let live = stats
+        .live
+        .as_ref()
+        .map(|live| live.download_speed.as_bytes() > 0 || live.upload_speed.as_bytes() > 0)
+        .unwrap_or(false);
+      live || entry.handle.with_metadata(|metadata| metadata.file_infos.len()).is_err()
+    })
   }
 
   fn library_snapshot(&self, entry: &LibraryEntry) -> Value {
     let path = self.library_entry_path(entry);
-    let exists = path.as_ref().map(|path| path.is_file()).unwrap_or(false);
+    let exists = path
+      .as_ref()
+      .map(|path| self.file_exists_cache.get_or_check(path))
+      .unwrap_or(false);
     let can_play = exists
       && entry.media_type == "video"
       && (ffmpeg::is_streamable_video(&entry.file_name) || entry.source.as_deref() == Some("local"));
@@ -2814,7 +3209,7 @@ impl AppState {
       .poster_path
       .as_ref()
       .and_then(|poster| library::abs_for_relative(&self.download_dir, poster))
-      .filter(|poster| poster.is_file())
+      .filter(|poster| self.file_exists_cache.get_or_check(poster))
       .map(|_| {
         format!(
           "{}/poster/{}",
@@ -2868,13 +3263,13 @@ impl AppState {
     info_hash: &str,
     entry: &TorrentEntry,
     downloads: &[DownloadRecord],
+    progress: &HashMap<String, Playback>,
+    library_playback: &HashMap<String, HashMap<usize, Playback>>,
   ) -> Value {
     let stats = entry.handle.stats();
-    let total_files = entry
-      .handle
-      .with_metadata(|metadata| metadata.file_infos.len())
-      .ok();
-    let ready = total_files.is_some();
+    let cached = cached_files_for(entry, &self.download_dir);
+    let ready = cached.is_some();
+    let total_files = cached.map(|files| files.len());
     let download_record = downloads
       .iter()
       .find(|download| download.info_hash == info_hash);
@@ -2891,14 +3286,20 @@ impl AppState {
       .handle
       .name()
       .unwrap_or_else(|| "Loading torrent…".to_string());
-    let files = if ready {
-      self.files_for(info_hash, &entry.handle, Some(MAX_SNAPSHOT_FILES))
-    } else {
-      Vec::new()
-    };
-    let total_length = entry
-      .handle
-      .with_metadata(|metadata| metadata.info.lengths().total_length())
+    let files = cached
+      .map(|_| {
+        self.files_for_entry(
+          info_hash,
+          entry,
+          Some(MAX_SNAPSHOT_FILES),
+          &stats,
+          progress,
+          library_playback.get(info_hash),
+        )
+      })
+      .unwrap_or_default();
+    let total_length = cached
+      .map(|files| files.iter().map(|file| file.length).sum())
       .unwrap_or(stats.total_bytes);
     let peers = stats
       .live
@@ -2936,31 +3337,21 @@ impl AppState {
       .or_else(|| download_record.and_then(|download| download.error.clone()));
     let download_snapshot = download_record.map(|record| {
       let file_indices = record.file_indices.clone();
-      let meta = record.files_meta.clone();
+      let meta = &record.files_meta;
       let mut total_bytes = 0u64;
       let mut downloaded_bytes = 0u64;
-      if ready {
-        let file_lengths = entry
-          .handle
-          .with_metadata(|metadata| {
-            metadata
-              .file_infos
-              .iter()
-              .map(|file| file.len)
-              .collect::<Vec<_>>()
-          })
-          .unwrap_or_default();
+      if let Some(files) = cached {
         for &index in &file_indices {
-          let Some(&length) = file_lengths.get(index) else {
+          let Some(file) = files.get(index) else {
             continue;
           };
-          total_bytes += length;
+          total_bytes += file.length;
           let bytes = stats
             .file_progress
             .get(index)
             .copied()
             .unwrap_or(0)
-            .min(length);
+            .min(file.length);
           downloaded_bytes += bytes;
         }
       } else {
@@ -2969,30 +3360,15 @@ impl AppState {
       let mut title = name.clone();
       if file_indices.len() == 1 {
         let index = file_indices[0];
-        let file_name = if ready {
-          entry
-            .handle
-            .with_metadata(|metadata| {
-              metadata.file_infos.get(index).map(|file| {
-                file
-                  .relative_filename
-                  .file_name()
-                  .and_then(|value| value.to_str())
-                  .unwrap_or_default()
-                  .to_string()
-              })
-            })
-            .ok()
-            .flatten()
-        } else {
-          None
-        }
-        .or_else(|| {
-          meta
-            .iter()
-            .find(|item| item.index == index)
-            .map(|item| item.file_name.clone())
-        });
+        let file_name = cached
+          .and_then(|files| files.get(index))
+          .map(|file| file.name.clone())
+          .or_else(|| {
+            meta
+              .iter()
+              .find(|item| item.index == index)
+              .map(|item| item.file_name.clone())
+          });
         if let Some(file_name) = file_name {
           title = ffmpeg::display_title(&file_name);
         }
@@ -3072,62 +3448,50 @@ impl AppState {
     })
   }
 
-  fn files_for(&self, info_hash: &str, handle: &Arc<ManagedTorrent>, limit: Option<usize>) -> Vec<Value> {
-    let stats = handle.stats();
-    let file_infos = handle
-      .with_metadata(|metadata| {
-        metadata
-          .file_infos
-          .iter()
-          .map(|file| (file.relative_filename.clone(), file.len))
-          .collect::<Vec<_>>()
+  fn library_playback_for(&self, info_hash: &str) -> HashMap<usize, Playback> {
+    lock(&self.state)
+      .library
+      .iter()
+      .filter(|entry| entry.info_hash == info_hash)
+      .filter_map(|entry| {
+        let position = entry.progress.filter(|value| value.is_finite() && *value > 0.0)?;
+        Some((
+          entry.file_index,
+          Playback {
+            position,
+            duration: entry.duration,
+            updated_at: entry.last_played_at.clone().unwrap_or_default(),
+          },
+        ))
       })
-      .unwrap_or_default();
-    let progress = lock(&self.progress).clone();
-    let library_playback: HashMap<usize, Playback> = {
-      let state = lock(&self.state);
-      state
-        .library
-        .iter()
-        .filter(|entry| entry.info_hash == info_hash)
-        .filter_map(|entry| {
-          let position = entry.progress.filter(|value| value.is_finite() && *value > 0.0)?;
-          Some((
-            entry.file_index,
-            Playback {
-              position,
-              duration: entry.duration,
-              updated_at: entry.last_played_at.clone().unwrap_or_default(),
-            },
-          ))
-        })
-        .collect()
+      .collect()
+  }
+
+  fn files_for_entry(
+    &self,
+    info_hash: &str,
+    entry: &TorrentEntry,
+    limit: Option<usize>,
+    stats: &TorrentStats,
+    progress: &HashMap<String, Playback>,
+    library_playback: Option<&HashMap<usize, Playback>>,
+  ) -> Vec<Value> {
+    let Some(file_infos) = cached_files_for(entry, &self.download_dir) else {
+      return Vec::new();
     };
-    let output_folder = handle.output_folder();
-    let mut files = Vec::new();
-    for (index, (path, length)) in file_infos.into_iter().enumerate() {
-      if limit.map(|value| index >= value).unwrap_or(false) {
-        break;
-      }
-      let path_text = path.to_string_lossy().replace('\\', "/");
-      let relative_path = library::file_relative_path(output_folder, &self.download_dir, &path)
-        .unwrap_or_else(|| path_text.clone());
-      let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| path_text.clone());
+    let count = limit.map(|value| value.min(file_infos.len())).unwrap_or(file_infos.len());
+    let mut files = Vec::with_capacity(count);
+    for (index, file) in file_infos.iter().take(count).enumerate() {
       let bytes = stats.file_progress.get(index).copied().unwrap_or(0);
-      let progress_value = if length > 0 {
-        (bytes as f64 / length as f64).clamp(0.0, 1.0)
+      let progress_value = if file.length > 0 {
+        (bytes as f64 / file.length as f64).clamp(0.0, 1.0)
       } else {
         0.0
       };
-      let done = length > 0 && bytes >= length;
+      let done = file.length > 0 && bytes >= file.length;
       let playback = progress
         .get(&format!("{info_hash}:{index}"))
-        .cloned()
-        .or_else(|| library_playback.get(&index).cloned())
+        .or_else(|| library_playback.and_then(|map| map.get(&index)))
         .map(|value| {
           json!({
             "position": value.position,
@@ -3137,13 +3501,13 @@ impl AppState {
         });
       files.push(json!({
         "index": index,
-        "name": name,
-        "path": relative_path,
-        "length": length,
-        "type": ffmpeg::guess_mime(&name),
-        "isVideo": ffmpeg::is_video_file(&name),
-        "isAudio": ffmpeg::is_audio_file(&name),
-        "canStream": ffmpeg::is_streamable_video(&name),
+        "name": file.name,
+        "path": file.path,
+        "length": file.length,
+        "type": file.mime,
+        "isVideo": file.is_video,
+        "isAudio": file.is_audio,
+        "canStream": file.can_stream,
         "progress": progress_value,
         "done": done,
         "playback": playback,
@@ -4023,5 +4387,276 @@ mod tests {
     let _ = std::fs::remove_dir_all(&root);
   }
 
-}
+  #[test]
+  fn throttles_periodic_progress_saves_but_flushes_immediate_updates() {
+    let root = std::env::temp_dir().join(format!("streami-progress-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let state = AppState::new(
+      None,
+      data_dir.clone(),
+      download_dir,
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    );
+    let target = json!({ "kind": "torrent", "infoHash": "abc", "fileIndex": 0 });
+    let saved = || -> Value {
+      serde_json::from_str(&std::fs::read_to_string(data_dir.join("state.json")).unwrap()).unwrap()
+    };
+    state.set_playback_progress(&target, 10.0, Some(100.0), false);
+    assert_eq!(
+      saved().pointer("/streamProgress/abc:0/position").and_then(Value::as_f64),
+      Some(10.0)
+    );
+    state.set_playback_progress(&target, 20.0, Some(100.0), false);
+    assert_eq!(
+      saved().pointer("/streamProgress/abc:0/position").and_then(Value::as_f64),
+      Some(10.0)
+    );
+    assert_eq!(
+      lock(&state.progress).get("abc:0").map(|playback| playback.position),
+      Some(20.0)
+    );
+    state.set_playback_progress(&target, 30.0, Some(100.0), true);
+    assert_eq!(
+      saved().pointer("/streamProgress/abc:0/position").and_then(Value::as_f64),
+      Some(30.0)
+    );
+    state.set_playback_progress(&target, 0.0, Some(100.0), false);
+    assert!(saved().pointer("/streamProgress/abc:0").is_none());
+    let _ = std::fs::remove_dir_all(&root);
+  }
 
+  #[tokio::test]
+  async fn deleting_library_item_prunes_related_caches() {
+    let root = std::env::temp_dir().join(format!("streami-delete-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let state = Arc::new(AppState::new(
+      None,
+      data_dir,
+      download_dir.clone(),
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    ));
+    let video_path = download_dir.join("Cleanup.Test.2024.mp4");
+    std::fs::write(&video_path, b"video").unwrap();
+    let added = state.add_local_video(&video_path.to_string_lossy()).unwrap();
+    let id = added.get("id").and_then(Value::as_str).unwrap().to_string();
+    let library_key = format!("library:{id}");
+    let probe_key = format!("local:{id}:1:0");
+    lock(&state.online_subtitles).insert(library_key.clone(), Vec::new());
+    state.probes.lock().await.insert(
+      probe_key.clone(),
+      Probe {
+        video_codec: None,
+        audio_codec: None,
+        video_width: None,
+        video_height: None,
+        video_bitrate: None,
+        audio_bitrate: None,
+        needs_audio_transcode: false,
+        duration: None,
+        audios: Vec::new(),
+        subtitles: Vec::new(),
+        media_title: None,
+        show: None,
+        season: None,
+        episode: None,
+        year: None,
+      },
+    );
+    let result = state.delete_library_item(&id).await.unwrap();
+    assert_eq!(result.get("deletedFile").and_then(Value::as_bool), Some(false));
+    assert!(!lock(&state.online_subtitles).contains_key(&library_key));
+    assert!(!state.probes.lock().await.contains_key(&probe_key));
+    assert!(video_path.is_file());
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn reports_active_work_for_queued_and_paused_downloads() {
+    let root = std::env::temp_dir().join(format!("streami-active-work-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let state = AppState::new(
+      None,
+      data_dir,
+      download_dir,
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    );
+    assert!(!state.has_active_work());
+    let record = |status: &str| DownloadRecord {
+      info_hash: "hash".to_string(),
+      name: "hash".to_string(),
+      status: status.to_string(),
+      started_at: "2026-01-01T00:00:00Z".to_string(),
+      queued_at: "2026-01-01T00:00:00Z".to_string(),
+      file_indices: vec![0],
+      files_meta: Vec::new(),
+      entity: None,
+      error: None,
+    };
+    lock(&state.state).downloads = vec![record("paused")];
+    assert!(!state.has_active_work());
+    lock(&state.state).downloads = vec![record("queued")];
+    assert!(state.has_active_work());
+    lock(&state.state).downloads = vec![record("downloading")];
+    assert!(state.has_active_work());
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[tokio::test]
+  async fn removing_inactive_torrent_record_prunes_caches() {
+    let root = std::env::temp_dir().join(format!("streami-remove-inactive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let state = Arc::new(AppState::new(
+      None,
+      data_dir,
+      download_dir,
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    ));
+    lock(&state.state).downloads.push(DownloadRecord {
+      info_hash: "hash".to_string(),
+      name: "hash".to_string(),
+      status: "paused".to_string(),
+      started_at: "2026-01-01T00:00:00Z".to_string(),
+      queued_at: "2026-01-01T00:00:00Z".to_string(),
+      file_indices: vec![0],
+      files_meta: Vec::new(),
+      entity: None,
+      error: None,
+    });
+    lock(&state.progress).insert(
+      "hash:0".to_string(),
+      Playback {
+        position: 12.0,
+        duration: Some(100.0),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+      },
+    );
+    lock(&state.online_subtitles).insert("torrent:hash:0".to_string(), Vec::new());
+    state.probes.lock().await.insert(
+      "torrent:hash:0".to_string(),
+      Probe {
+        video_codec: None,
+        audio_codec: None,
+        video_width: None,
+        video_height: None,
+        video_bitrate: None,
+        audio_bitrate: None,
+        needs_audio_transcode: false,
+        duration: None,
+        audios: Vec::new(),
+        subtitles: Vec::new(),
+        media_title: None,
+        show: None,
+        season: None,
+        episode: None,
+        year: None,
+      },
+    );
+    state.remove_torrent("hash").await.unwrap();
+    assert!(lock(&state.state).downloads.is_empty());
+    assert!(!lock(&state.progress).contains_key("hash:0"));
+    assert!(!lock(&state.online_subtitles).contains_key("torrent:hash:0"));
+    assert!(!state.probes.lock().await.contains_key("torrent:hash:0"));
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn existence_cache_expires_and_invalidates() {
+    let root = std::env::temp_dir().join(format!("streami-exists-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("video.mp4");
+    std::fs::write(&file, b"video").unwrap();
+    let cache = ExistenceCache::new(Duration::from_millis(40));
+    assert!(cache.get_or_check(&file));
+    std::fs::remove_file(&file).unwrap();
+    assert!(cache.get_or_check(&file));
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!cache.get_or_check(&file));
+    std::fs::write(&file, b"video").unwrap();
+    assert!(!cache.get_or_check(&file));
+    cache.invalidate(&file);
+    assert!(cache.get_or_check(&file));
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn probe_cache_writes_are_throttled_and_flushed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("streami-probe-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let fake_ffmpeg = root.join("fake-ffmpeg.sh");
+    std::fs::write(
+      &fake_ffmpeg,
+      r#"#!/bin/sh
+cat >&2 <<'EOF'
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'fake.mp4':
+  Duration: 00:01:00.00, start: 0.000000, bitrate: 900 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1280x720, 800 kb/s, 25 fps
+  Stream #0:1[0x2](eng): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s
+EOF
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&fake_ffmpeg).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&fake_ffmpeg, permissions).unwrap();
+    let state = AppState::new(
+      None,
+      data_dir.clone(),
+      download_dir,
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      Some(fake_ffmpeg),
+    );
+    let cache_path = data_dir.join("probe-cache.json");
+    assert!(state
+      .probe_media("input-1", "probe-key-1", Duration::from_secs(2))
+      .await
+      .is_some());
+    let first = std::fs::read_to_string(&cache_path).unwrap();
+    assert!(first.contains("probe-key-1"));
+    assert!(state
+      .probe_media("input-2", "probe-key-2", Duration::from_secs(2))
+      .await
+      .is_some());
+    let throttled = std::fs::read_to_string(&cache_path).unwrap();
+    assert!(!throttled.contains("probe-key-2"));
+    state.flush_probe_cache().await;
+    let flushed = std::fs::read_to_string(&cache_path).unwrap();
+    assert!(flushed.contains("probe-key-1"));
+    assert!(flushed.contains("probe-key-2"));
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+}

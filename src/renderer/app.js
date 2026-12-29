@@ -99,6 +99,7 @@
     },
     playerFilesKey: null,
     libraryRenderKey: null,
+    torrentCardCache: new Map(),
     audioTracksKey: null,
     localAudioTracksKey: null,
     playbackProgress: {
@@ -262,7 +263,6 @@
       activeId: null,
       loading: false,
       error: null,
-      blobUrl: null,
       online: [],
       onlineLoading: false,
       onlineError: null,
@@ -747,7 +747,7 @@
     if (force && position < 1 && tracker.lastPosition < 1) return
     tracker.lastPosition = position
     tracker.lastSentAt = now
-    invoke('setPlaybackProgress', target, position, duration).catch(() => {})
+    invoke('setPlaybackProgress', target, position, duration, force).catch(() => {})
   }
 
   function clearPlaybackProgress (key) {
@@ -757,7 +757,7 @@
     tracker.lastPosition = 0
     tracker.lastSentAt = Date.now()
     if (!target) return
-    invoke('setPlaybackProgress', target, 0, playbackDuration(key)).catch(() => {})
+    invoke('setPlaybackProgress', target, 0, playbackDuration(key), true).catch(() => {})
   }
 
   function continueWatchingEntries (library) {
@@ -1082,6 +1082,10 @@
     return `<button class="icon-btn" type="button" data-action="open-torrent-details" data-hash="${esc(torrent.infoHash)}" title="Torrent details" aria-label="Torrent details for ${esc(torrent.name || 'torrent')}">${icon('info')}</button>`
   }
 
+  function infoRow (label, value, mono = false) {
+    return `<div class="info-row"><span class="info-label">${esc(label)}</span><span class="info-value${mono ? ' is-mono' : ''}">${esc(value)}</span></div>`
+  }
+
   function renderTorrentDetailsModal () {
     const details = state.torrentDetails
     if (!details) return
@@ -1119,7 +1123,7 @@
       ['ETA', download?.etaMs != null ? formatEta(download.etaMs) : '—'],
       ['Folder', torrent.outputFolder || '—']
     ]
-    const rowsMarkup = rows.map(([label, value]) => `<div class="info-row"><span class="info-label">${esc(label)}</span><span class="info-value${label === 'Info hash' || label === 'Folder' ? ' is-mono' : ''}">${esc(value)}</span></div>`).join('')
+    const rowsMarkup = rows.map(([label, value]) => infoRow(label, value, label === 'Info hash' || label === 'Folder')).join('')
     const trackers = Array.isArray(torrent.trackers) ? torrent.trackers : []
     const trackersMarkup = trackers.length
       ? `<div class="info-section">
@@ -1215,7 +1219,7 @@
       closeModal()
       return
     }
-    const rows = data.rows.map(([label, value]) => `<div class="info-row"><span class="info-label">${esc(label)}</span><span class="info-value${label === 'Path' || label === 'File' ? ' is-mono' : ''}">${esc(value)}</span></div>`).join('')
+    const rows = data.rows.map(([label, value]) => infoRow(label, value, label === 'Path' || label === 'File')).join('')
     els.modalRoot.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal media-info-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -1250,9 +1254,9 @@
     const torrentCount = snapshot.torrents.length
     const libraryCount = snapshot.library.length
 
-    els.navTorrentCount.textContent = torrentCount > 99 ? '99+' : String(torrentCount)
+    setTextIfChanged(els.navTorrentCount, torrentCount > 99 ? '99+' : String(torrentCount))
     els.navTorrentCount.classList.toggle('hidden', torrentCount === 0)
-    els.navLibraryCount.textContent = libraryCount > 99 ? '99+' : String(libraryCount)
+    setTextIfChanged(els.navLibraryCount, libraryCount > 99 ? '99+' : String(libraryCount))
     els.navLibraryCount.classList.toggle('hidden', libraryCount === 0)
 
     const playerActive = state.view === 'player'
@@ -1273,8 +1277,8 @@
     els.navSettings.toggleAttribute('aria-current', settingsActive)
     if (settingsActive) els.navSettings.setAttribute('aria-current', 'page')
 
-    els.downloadsPath.textContent = snapshot.app.downloadsDir
-    els.downloadsPath.title = snapshot.app.downloadsDir
+    setTextIfChanged(els.downloadsPath, snapshot.app.downloadsDir)
+    if (els.downloadsPath.title !== snapshot.app.downloadsDir) els.downloadsPath.title = snapshot.app.downloadsDir
   }
 
   function renderCurrentView () {
@@ -1450,6 +1454,9 @@
     }
     for (const hash of state.fullTorrentFiles.keys()) {
       if (!activeHashes.has(hash)) state.fullTorrentFiles.delete(hash)
+    }
+    for (const hash of state.expanded) {
+      if (!activeHashes.has(hash)) state.expanded.delete(hash)
     }
 
     reconcileStream(snapshot)
@@ -2073,12 +2080,12 @@
     if (!stream) return
     const torrent = state.snapshot?.torrents.find((item) => item.infoHash === stream.infoHash)
 
-    els.streamTitle.textContent = stream.title
-    els.streamTitle.title = stream.title
+    setTextIfChanged(els.streamTitle, stream.title)
+    if (els.streamTitle.title !== stream.title) els.streamTitle.title = stream.title
     const downloaded = streamIsDownloaded(stream)
     const wasLocal = Boolean(els.streamNowPill?.classList.contains('is-local'))
-    if (els.streamNowLabel) els.streamNowLabel.textContent = downloaded ? 'Now playing' : 'Now streaming'
-    if (els.streamNowPill) els.streamNowPill.classList.toggle('is-local', downloaded)
+    setTextIfChanged(els.streamNowLabel, downloaded ? 'Now playing' : 'Now streaming')
+    if (els.streamNowPill && wasLocal !== downloaded) els.streamNowPill.classList.toggle('is-local', downloaded)
     if (wasLocal && !downloaded) restartNowPillAnimation()
     const ext = extOf(stream.fileName) || 'VIDEO'
     const subParts = [ext, formatBytes(stream.size)]
@@ -2093,7 +2100,7 @@
       if (!stream.duration) conversions.push('seeking limited')
       subParts.push(conversions.join(' · '))
     } else subParts.push(downloaded ? 'Downloaded' : 'Streaming from torrent')
-    els.streamSub.textContent = subParts.join(' · ')
+    setTextIfChanged(els.streamSub, subParts.join(' · '))
 
     const next = nextUpDescriptor('stream')
     if (els.streamNextButton) {
@@ -2106,7 +2113,7 @@
       stats.push(plural(torrent.peers || 0, 'peer'))
       stats.push(`↓ ${formatSpeed(torrent.speed || 0)}`)
     }
-    els.streamStats.textContent = stats.join(' · ')
+    setTextIfChanged(els.streamStats, stats.join(' · '))
 
     if (stream.local) {
       setHtmlIfChanged(els.streamSaveSlot, `<span class="saved-state is-done">${icon('check')}In your Library</span>`)
@@ -2380,13 +2387,56 @@
     )
   }
 
+  function torrentCardKey (torrent, savedIndices) {
+    const download = torrent.download
+    const files = torrent.files || []
+    const fileKey = files.map((file) => `${file.index}:${file.done ? 1 : 0}:${Math.round(clamp01(file.progress) * 100)}:${Math.floor(resumeTimeFor(file.playback?.position, file.playback?.duration))}`).join(',')
+    const pendingKey = [...state.pending].filter((key) => key.includes(torrent.infoHash)).sort().join(',')
+    const activeKey = state.activeStream && !state.activeStream.local && state.activeStream.infoHash === torrent.infoHash ? state.activeStream.fileIndex : ''
+    return JSON.stringify([
+      torrent.infoHash, torrent.name, torrent.status, torrent.error, torrent.ready,
+      torrent.totalLength, torrent.filesTotal, torrent.filesTruncated, torrent.peers, torrent.peerRetryAt,
+      download ? [download.status, download.title, download.progress, download.downloadedBytes, download.totalLength, download.speed, download.etaMs, download.queuePosition, download.queueLength, download.fileCount, download.fileIndices] : null,
+      fileKey,
+      state.expanded.has(torrent.infoHash),
+      state.fileQueries.get(torrent.infoHash) || '',
+      state.fullTorrentFiles.has(torrent.infoHash),
+      activeKey,
+      pendingKey,
+      savedIndices
+    ])
+  }
+
   function renderStreamList () {
     const torrents = state.snapshot.torrents
     if (torrents.length === 0) {
+      state.torrentCardCache.clear()
       updateListHtml(els.torrentList, '')
       return
     }
-    updateListHtml(els.torrentList, torrents.map(renderTorrentCard).join(''))
+    const activeHashes = new Set(torrents.map((torrent) => torrent.infoHash))
+    for (const hash of state.torrentCardCache.keys()) {
+      if (!activeHashes.has(hash)) state.torrentCardCache.delete(hash)
+    }
+    const savedByHash = new Map()
+    for (const entry of state.snapshot.library) {
+      let indices = savedByHash.get(entry.infoHash)
+      if (!indices) {
+        indices = []
+        savedByHash.set(entry.infoHash, indices)
+      }
+      indices.push(entry.fileIndex)
+    }
+    for (const indices of savedByHash.values()) indices.sort((a, b) => a - b)
+    const html = torrents.map((torrent) => {
+      const key = torrentCardKey(torrent, savedByHash.get(torrent.infoHash) || [])
+      const cached = state.torrentCardCache.get(torrent.infoHash)
+      if (cached && cached.key === key) return cached.html
+      const next = renderTorrentCard(torrent)
+      state.torrentCardCache.set(torrent.infoHash, { key, html: next })
+      return next
+    }).join('')
+    updateListHtml(els.torrentList, html)
   }
 
   // Progress updates arrive frequently. Keep existing controls alive when
@@ -2401,6 +2451,10 @@
   function setHtmlIfChanged (element, html) {
     if (element.innerHTML === html) return
     element.innerHTML = html
+  }
+
+  function setTextIfChanged (element, text) {
+    if (element && element.textContent !== text) element.textContent = text
   }
 
   function syncListChildren (parent, source) {
@@ -3351,7 +3405,7 @@
       const savedPosition = restart ? 0 : (Number.isFinite(info?.progress) ? info.progress : entry.progress)
       const resume = resumeTimeFor(savedPosition, playback.duration)
       if (restart) {
-        invoke('setPlaybackProgress', { kind: 'library', id: entry.id }, 0, playback.duration || 0).catch(() => {})
+        invoke('setPlaybackProgress', { kind: 'library', id: entry.id }, 0, playback.duration || 0, true).catch(() => {})
       }
       if (resume > 0) showToast(`Resuming from ${formatDuration(resume)}`)
       if (playback.duration) {
@@ -3373,7 +3427,7 @@
     if (added) parts.push(added)
     const duration = formatDuration(state.localPlayback?.duration || els.localVideo.duration)
     if (duration) parts.push(duration)
-    els.watchMeta.textContent = parts.join(' · ')
+    setTextIfChanged(els.watchMeta, parts.join(' · '))
   }
 
   function renderWatchView () {
@@ -3393,8 +3447,8 @@
       loadLocalVideo(entry)
     }
 
-    els.watchTitle.textContent = entry.title
-    els.watchTitle.title = entry.fileName
+    setTextIfChanged(els.watchTitle, entry.title)
+    if (els.watchTitle.title !== entry.fileName) els.watchTitle.title = entry.fileName
     updateWatchMeta(entry)
     renderLocalAudioTracks()
     if (androidPlayerActive('local')) scheduleAndroidPlayerRect()
@@ -4087,8 +4141,6 @@
     if (entry.rafId) cancelAnimationFrame(entry.rafId)
     entry.rafId = null
     for (const track of [...video.querySelectorAll('track')]) track.remove()
-    if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl)
-    entry.blobUrl = null
     entry.cues = []
     entry.activeVtt = null
     entry.activeLabel = ''
@@ -7195,6 +7247,12 @@
     window.addEventListener('beforeunload', () => {
       savePlaybackProgress('stream', { force: true })
       savePlaybackProgress('local', { force: true })
+      clearTimeout(state.renderTimer)
+      clearTimeout(mseUpgradeTimer)
+      clearTimeout(androidRectTimer)
+      clearNextUp('stream')
+      clearNextUp('local')
+      mseStop()
     })
   }
 

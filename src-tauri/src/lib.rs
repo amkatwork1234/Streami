@@ -524,8 +524,9 @@ fn set_playback_progress(
   target: Value,
   position: f64,
   duration: Option<f64>,
+  immediate: Option<bool>,
 ) -> Value {
-  state.set_playback_progress(&target, position, duration)
+  state.set_playback_progress(&target, position, duration, immediate.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -972,8 +973,11 @@ pub fn run() {
       let tick_state = state.clone();
       tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut tick_count: u64 = 0;
         loop {
           interval.tick().await;
+          tick_count = tick_count.wrapping_add(1);
+          tick_state.flush_probe_cache_if_dirty().await;
           let has_torrents = tick_state
             .torrents
             .lock()
@@ -984,11 +988,16 @@ pub fn run() {
             .lock()
             .map(|state| !state.downloads.is_empty())
             .unwrap_or(false);
-          if has_torrents || has_downloads {
-            tick_state.pump_downloads().await;
-            tick_state.check_downloads().await;
-            tick_state.emit_snapshot();
+          if !has_torrents && !has_downloads {
+            continue;
           }
+          let busy = tick_state.has_active_work();
+          if !busy && tick_count % 4 != 0 {
+            continue;
+          }
+          tick_state.pump_downloads().await;
+          tick_state.check_downloads().await;
+          tick_state.emit_snapshot();
         }
       });
 
@@ -1070,6 +1079,11 @@ pub fn run() {
     }
     #[cfg(target_os = "macos")]
     tauri::RunEvent::Reopen { .. } => desktop::show_main_window(_app_handle),
+    tauri::RunEvent::Exit => {
+      if let Some(state) = _app_handle.try_state::<Arc<AppState>>() {
+        state.flush_probe_cache_blocking();
+      }
+    }
     _ => {}
   });
 }

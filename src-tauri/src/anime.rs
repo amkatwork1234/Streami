@@ -84,8 +84,16 @@ fn client() -> &'static reqwest::Client {
 }
 
 async fn graphql(query: &str, variables: Value) -> Result<Value, String> {
+  graphql_at(&anilist_api(), query, variables).await
+}
+
+async fn graphql_at(api: &str, query: &str, variables: Value) -> Result<Value, String> {
+  let cache_key = format!("anilist:{api}:{query}:{variables}");
+  if let Some(value) = crate::catalog::response_cache().get(&cache_key) {
+    return Ok(value);
+  }
   let response = client()
-    .post(anilist_api())
+    .post(api)
     .header("accept", "application/json")
     .header("content-type", "application/json")
     .json(&json!({ "query": query, "variables": variables }))
@@ -112,10 +120,12 @@ async fn graphql(query: &str, variables: Value) -> Result<Value, String> {
       detail.to_string()
     });
   }
-  response
+  let value = response
     .json::<Value>()
     .await
-    .map_err(|error| format!("The anime service sent an invalid response: {error}"))
+    .map_err(|error| format!("The anime service sent an invalid response: {error}"))?;
+  crate::catalog::response_cache().insert(cache_key, value.clone());
+  Ok(value)
 }
 
 fn normalize_title(value: &str) -> String {
@@ -487,4 +497,43 @@ pub async fn meta(raw_id: &str) -> Result<Value, String> {
     "imdbType": resolved.as_ref().and_then(|value| value.get("type")).cloned().unwrap_or(Value::Null),
     "videos": videos,
   }))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::Arc;
+
+  use axum::extract::State;
+  use axum::routing::post;
+  use axum::{Json, Router};
+
+  async fn mock_graphql(State(hits): State<Arc<AtomicUsize>>) -> Json<Value> {
+    hits.fetch_add(1, Ordering::SeqCst);
+    Json(json!({ "data": { "ok": true } }))
+  }
+
+  #[tokio::test]
+  async fn graphql_caches_successful_responses() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+      .route("/", post(mock_graphql))
+      .with_state(hits.clone());
+    let server = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{address}/");
+    let first = graphql_at(&url, "query { Page { pageInfo { hasNextPage } } }", json!({ "page": 1 }))
+      .await
+      .unwrap();
+    let second = graphql_at(&url, "query { Page { pageInfo { hasNextPage } } }", json!({ "page": 1 }))
+      .await
+      .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.abort();
+  }
 }

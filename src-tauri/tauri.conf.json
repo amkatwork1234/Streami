@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://images.metahub.space https://s4.anilist.co http://127.0.0.1:*; media-src 'self' http://127.0.0.1:* blob:; frame-src 'self' http://127.0.0.1:*; font-src 'self'; connect-src 'self' http://127.0.0.1:* ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }
   },
   "plugins": {

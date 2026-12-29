@@ -9,16 +9,21 @@ third-party services (Cinemeta, Torrentio, AniList) and subtitle search queries
 OpenSubtitles; Streami only plays torrents you choose, so use it with material
 you have the right to access.
 
+The current app is built with **Tauri 2** (Rust backend, vanilla HTML/CSS/JS
+renderer). The earlier Electron implementation remains in `src/main/` for the
+legacy smoke/playback tests, but it is not the app built by
+`npm run tauri:build`.
+
 ## What you can do
 
 - **Browse** movies and series from public catalogs, search by title, filter by
   genre, and load more results a page at a time.
+- **Anime tab** for discovering anime titles, with genre filters and Load more
+  pagination.
 - **Torrent filters**: narrow a title's torrent options by quality, provider,
   or minimum seeders, then clear the filters to see everything again.
 - **Watchlist and Favorites**: save any Browse title to your Watchlist or
   Favorites and reopen it from the Browse tabs.
-- **Anime tab** for discovering anime titles, with genre filters and Load more
-  pagination.
 - **Stream** a video while it downloads, or **download** it for later.
 - **Library** keeps everything you saved together, with posters, in one place.
 - **Resume playback**: Streami remembers where you stopped in Library videos
@@ -30,9 +35,13 @@ you have the right to access.
 - **Library tools**: search by title, filter Movies or Series, sort by
   recently added, title, or size, and reveal any item or episode in your file
   manager with **Show in folder**.
-- **Add your own videos**: choose a local video file from the Library to play
-  it in the built-in player with sidecar, embedded, online or opened subtitle
-  files. The original file stays where it is.
+- **Add your own videos**: choose a local video file or import a folder from
+  the Library. Local files stay where they are and play in the built-in player
+  with sidecar, embedded, online or opened subtitle files.
+- **Metadata matching**: match local videos to Cinemeta/AniList titles, pick
+  from candidate matches, bulk-match unmatched items, and read embedded title,
+  show, season, episode and year tags when available. Matched posters and
+  thumbnails are cached for offline browsing.
 - **Drag and drop**: drop a `.torrent` file or a magnet link anywhere in the
   window to add it without leaving the current view.
 - **Magnet links**: click a `magnet:` link to open Streami and add the torrent.
@@ -45,37 +54,47 @@ you have the right to access.
   and sidecar files for Library videos, search online, open your own `.srt` /
   `.vtt` / `.ass` / `.ssa` file, and nudge their position or timing while
   watching. A matching local sidecar or embedded subtitle is selected
-  automatically without an online search.
+  automatically without an online search. Manual online search keeps a results
+  picker and recent search history.
 - **Audio track** selection for torrents and Library videos with more than one
   audio track, including direct-play files (selecting a non-default track
   converts on the fly).
-- Automatic conversion for audio formats the built-in player cannot play
+- **Automatic conversion** for audio formats the built-in player cannot play
   (AC-3, DTS and similar), and for video codecs it cannot decode (HEVC and
-  similar are converted to H.264 720p).
+  similar are converted to H.264 720p). Hardware-accelerated encoding is used
+  when available and falls back to software automatically.
 - **Download queue** so only a few downloads run at once (configurable), with
-  pause/resume, cancel, and up/down controls to reorder queued downloads.
+  pause/resume, cancel, up/down queue controls, retry, and a total download
+  speed limit.
+- **Torrent details and media info** panels for inspecting a torrent's files,
+  trackers, peers, speeds and the current video's codecs, resolution, bitrates
+  and audio tracks.
+- **Optional subtitle translation addon** installed from Settings; the default
+  build ships with no addons enabled.
 - Day and night themes, close-to-tray, and a cache manager.
 
 ## Install
 
-Streami is an Electron app. Builds are produced locally with
-`electron-builder` (see [Build and run it yourself](#build-and-run-it-yourself));
-`release/` is not committed.
+Streami is a Tauri app. The release workflow publishes Linux AppImage, Windows
+NSIS installer and Android arm64 APK builds on GitHub Releases; local desktop
+builds are produced with `npm run tauri:build` (see
+[Build and run it yourself](#build-and-run-it-yourself)).
 
-- **Linux**: run `Streami-1.0.0.AppImage`. If it does not start, your system is
-  probably missing FUSE 2 (`libfuse2` / `libfuse2t64`). The build also contains
-  `linux-unpacked/streami`, which is an ordinary executable and does not need
-  FUSE.
-- **Windows**: build the NSIS installer (`.exe`) on Windows.
-- **macOS**: build the `.dmg` on macOS.
+- **Linux**: run the `Streami-*.AppImage` from the release. If it does not
+  start, your system is probably missing FUSE 2 (`libfuse2` / `libfuse2t64`);
+  use `APPIMAGE_EXTRACT_AND_RUN=1` or run the unpacked binary instead.
+- **Windows**: run the `Streami-*-windows-x64-setup.exe` NSIS installer. The
+  release build downloads a static ffmpeg and bundles it for Windows.
+- **Android**: install the `Streami-*-android-arm64.apk` (signed when the
+  Android keystore secrets are configured, otherwise unsigned).
+- **macOS**: Tauri bundle targets are configured, but macOS is not built by the
+  release workflow and has not been verified.
 
-Linux is the tested platform. Windows and macOS builds are configured but have
-not been verified. `ffmpeg` is only bundled for Linux x64; on other platforms
-set `STREAMI_FFMPEG` or install `ffmpeg` on `PATH` for audio/video conversion.
+Linux is the tested desktop platform.
 
 ## First steps
 
-1. Open **Browse** and pick a movie or anime title.
+1. Open **Browse** and pick a movie, series or anime title.
 2. Choose a torrent option from the list.
 3. Play a file to stream it, or press the download button to save it.
 4. Saved files appear in **Library**, where you can watch them offline.
@@ -102,109 +121,125 @@ Subtitles, audio tracks and subtitle timing are in the toolbar under the video.
 ## Where things are stored
 
 - **App data** (settings, library list, torrent state, saved `.torrent` files,
-  converted-video cache, codec-probe cache):
-  `~/.config/Streami` on Linux, `%APPDATA%\Streami` on Windows, and
-  `~/Library/Application Support/Streami` on macOS.
+  converted-video cache, codec-probe cache, addons):
+  `~/.local/share/app.streami.desktop` on Linux,
+  `%APPDATA%\app.streami.desktop` on Windows, and
+  `~/Library/Application Support/app.streami.desktop` on macOS.
 - **Downloads**: `~/Videos/Streami` by default. The sidebar has an
-  **Open folder** button. Cached posters live in
-  `~/Videos/Streami/.streami/posters/` by default.
+  **Open folder** button. Cached posters and thumbnails live under
+  `<downloads>/.streami/`.
+- **Overrides**: `STREAMI_DATA_DIR` and `STREAMI_DOWNLOAD_DIR` change the data
+  and download directories; `STREAMI_FFMPEG` selects a specific ffmpeg binary.
 
 Streami has no accounts, telemetry, or servers of its own. Network traffic goes
 to torrent peers and trackers, plus the public catalog and subtitle services
 used by Browse and subtitle search (Cinemeta, Torrentio, AniList, OpenSubtitles)
-and their poster image hosts. Converted-video and codec-probe caches can be
-cleared in Settings.
+and their poster image hosts. Catalog, anime and Torrentio responses are cached
+in memory for a short time to make navigation faster. Converted-video,
+codec-probe and stream caches can be cleared in Settings.
 
 ## Settings
 
 - Theme (day / night)
 - Close to tray
 - Maximum simultaneous downloads
+- Download speed limit
+- Auto-match local videos
+- Hardware-accelerated transcoding
 - Preferred subtitle language
-- Subtitle size and background
+- Subtitle position, sync, size and background
 - Remember volume
 - Cache management (converted videos, codec probes, stream cache)
+- Addons (optional subtitle translation)
+
+## Addons
+
+Addons are optional packages installed from **Settings → Addons**. The default
+build ships with no addons enabled. The bundled `subtitle-translate` addon
+translates the active subtitle track on demand; see
+[`addons/README.md`](addons/README.md) for details.
 
 ## Troubleshooting
 
 - **Slow loading or streaming**: a VPN can slow or block peer-to-peer traffic.
   Try again with the VPN off to check.
-- **AppImage will not launch**: install FUSE 2 (`libfuse2` / `libfuse2t64`), or
-  use `APPIMAGE_EXTRACT_AND_RUN=1 ./Streami-1.0.0.AppImage`, or run
-  `release/linux-unpacked/streami` instead.
+- **AppImage will not launch**: install FUSE 2 (`libfuse2` / `libfuse2t64`),
+  or run with `APPIMAGE_EXTRACT_AND_RUN=1`.
 - **A video will not play**: HEVC and several other video codecs are converted
   to H.264 720p automatically (this is CPU-heavy and needs ffmpeg). AV1 and
   other codecs are copied as-is and may still fail on some systems.
 - **No sound**: AC-3, DTS and similar audio is converted to AAC automatically;
   this needs ffmpeg (bundled on Linux x64, otherwise set `STREAMI_FFMPEG` or
   install `ffmpeg` on `PATH`).
+- **Hardware transcoding**: enable it in Settings; Streami probes the available
+  encoder and falls back to software if hardware encoding fails. The bundled
+  Linux ffmpeg exposes limited hardware encoders; use a system ffmpeg via
+  `STREAMI_FFMPEG` for NVENC/QSV/VAAPI/AMF support.
 
 ## Build and run it yourself
 
-You can run Streami from source or package it into a standalone app.
+### Prerequisites
+
+- Node 22+ and Rust (stable)
+- Linux: WebKitGTK 4.1 and Tauri build dependencies, for example on Ubuntu:
+  `sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils`
+- Install JS dependencies with `npm install` (or `bun install`; the committed
+  lockfile is `bun.lock`).
 
 ### Run from source
 
-Requires Node 22+ and the dependencies in `node_modules`. The committed
-lockfile is `bun.lock`; install with Bun (`bun install`) or `npm install`:
-
 ```bash
-./node_modules/.bin/electron . --no-sandbox
-./node_modules/.bin/electron . --no-sandbox --dev   # opens DevTools
+npm run tauri:dev
 ```
 
-`--no-sandbox` is needed on Linux systems where AppArmor restricts unprivileged
-user namespaces. Without it Chromium refuses to start. `npm start` runs
-`electron .`; on such systems use `npm start -- --no-sandbox`.
+This starts the Tauri desktop app with the renderer from `src/renderer/`.
+Source edits show up on the next launch when running from source.
 
 ### Build a standalone app
 
 ```bash
-./node_modules/.bin/electron-builder --linux AppImage --x64
+npm run tauri:build
 ```
 
-This writes two usable things into `release/`:
+The Linux AppImage is written under
+`src-tauri/target/release/bundle/appimage/`. `ffmpeg`
+(`vendor/ffmpeg/linux-x64/`) is bundled as a Tauri resource so audio/video
+conversion works in the packaged app on Linux x64.
 
-- `release/linux-unpacked/streami` is a plain executable and the most reliable
-  way to run the packaged app:
-  ```bash
-  ./release/linux-unpacked/streami --no-sandbox
-  ```
-- `release/Streami-1.0.0.AppImage` is the single-file build. It needs FUSE 2; if
-  that is missing, extract and run it instead:
-  ```bash
-  ./release/Streami-1.0.0.AppImage --appimage-extract
-  ./squashfs-root/AppRun --no-sandbox
-
-  # or run straight from the AppImage without installing anything
-  APPIMAGE_EXTRACT_AND_RUN=1 ./release/Streami-1.0.0.AppImage --no-sandbox
-  ```
-
-If the `electron-builder` launcher itself fails, run its CLI with Bun:
+### Checks and tests
 
 ```bash
-"$FREEBUFF_BUN" node_modules/electron-builder/out/cli/cli.js --linux AppImage --x64
+npm run check:versions
+cargo check --offline --manifest-path src-tauri/Cargo.toml
+cargo test --offline --lib --manifest-path src-tauri/Cargo.toml
+node --check src/renderer/tauri-shim.js
+node --check src/renderer/app.js
+npm test
 ```
 
-Use `--config.directories.output=/tmp/streami-build` to build somewhere other
-than `release/`, which is handy while another copy of the app is running.
+`npm test` runs the offline smoke test for the legacy Electron service.
+`npm run test:player` runs the legacy Electron playback test. The current
+Tauri backend is covered by `cargo test`.
 
-`ffmpeg` (`vendor/ffmpeg/linux-x64/`) is bundled into `resources/vendor` by the
-build, so audio/video conversion works in the packaged app on Linux x64. Other
-platforms need `STREAMI_FFMPEG` or `ffmpeg` on `PATH`. Source edits show up on
-the next launch when running from source, but a packaged build must be rebuilt.
+### Releases
+
+`.github/workflows/ci.yml` runs version checks, renderer syntax checks, the
+smoke test, `cargo check` and `cargo test` on pushes and pull requests, plus an
+Android debug APK build.
+`.github/workflows/release.yml` builds the Linux AppImage, Windows NSIS
+installer and Android arm64 APK for tags matching `v*` (for example
+`v0.1.0`), verifies that the tag matches the app version, and publishes a
+GitHub Release with checksums. The Windows job downloads a static ffmpeg into
+`vendor/ffmpeg/win32-x64/` before building. If
+`TAURI_SIGNING_PRIVATE_KEY` is configured as a repository secret, the Linux
+release also produces signed updater artifacts.
+
+All three version files (`package.json`, `src-tauri/Cargo.toml` and
+`src-tauri/tauri.conf.json`) must stay in sync; `npm run check:versions`
+enforces this.
 
 ## For developers
 
-See `AGENTS.md` for the project structure, commands and testing notes.
-`npm start` runs the app from source (add `-- --no-sandbox` on Linux systems
-where the Chromium sandbox is blocked), `npm test` runs the offline smoke test,
-`npm run test:player` runs the Electron playback test, and `npm run dist`
-builds a release.
-
-On Linux, if the app fails to start because of the Chromium sandbox, run it
-directly with:
-
-```bash
-./node_modules/.bin/electron . --no-sandbox
-```
+See [`AGENTS.md`](AGENTS.md) for the project structure, commands, invariants
+and testing notes. `HANDOFF.md` contains historical notes from earlier
+Electron debugging sessions.

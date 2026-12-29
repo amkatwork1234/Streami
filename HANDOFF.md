@@ -1,8 +1,10 @@
 # Streami — Handoff Notes
 
-> For current architecture, commands, invariants, and known issues, read
-> `AGENTS.md` first. This file is the historical log of earlier fixes and may
-> contain superseded details (for example, the tracker list in section 2).
+> Historical notes from the earlier Electron implementation. The current app is
+> Tauri 2; for current architecture, commands, invariants, and known issues read
+> `README.md` and `AGENTS.md` first. References below to Electron,
+> `release/Streami-1.0.0.AppImage`, `src/main/`, and the old tracker list are
+> kept for history and may be superseded by the current code.
 
 Date: 2026-12-18
 

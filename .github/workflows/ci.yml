@@ -26,6 +26,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+      - name: Check version alignment
+        run: node scripts/check-versions.mjs
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
@@ -51,6 +53,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+      - name: Check version alignment
+        run: node scripts/check-versions.mjs
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
