@@ -9,6 +9,7 @@ pub mod media;
 pub mod player;
 pub mod state;
 pub mod subtitles;
+pub mod updater;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -838,7 +839,10 @@ async fn addon_fetch(
 pub fn run() {
   let builder = tauri::Builder::default()
     .plugin(tauri_plugin_dialog::init())
-    .plugin(player::init())
+    .plugin(player::init());
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+  let builder = builder
     .on_page_load(|webview, payload| {
       if webview.label() == "main" {
         if let Some(queue) = webview.try_state::<Arc<desktop::MagnetQueue>>() {
@@ -977,6 +981,7 @@ pub fn run() {
         loop {
           interval.tick().await;
           tick_count = tick_count.wrapping_add(1);
+          tick_state.prune_probe_cache_if_due().await;
           tick_state.flush_probe_cache_if_dirty().await;
           let has_torrents = tick_state
             .torrents
@@ -1062,6 +1067,8 @@ pub fn run() {
       anime_list_page,
       anime_list,
       anime_meta,
+      updater::check_for_update,
+      updater::install_update,
     ]);
 
   let app = builder

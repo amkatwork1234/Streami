@@ -71,6 +71,8 @@ legacy smoke/playback tests, but it is not the app built by
   and audio tracks.
 - **Optional subtitle translation addon** installed from Settings; the default
   build ships with no addons enabled.
+- **Updates**: desktop builds check GitHub Releases for signed updates and can
+  download and install them from Settings.
 - Day and night themes, close-to-tray, and a cache manager.
 
 ## Install
@@ -86,7 +88,11 @@ builds are produced with `npm run tauri:build` (see
 - **Windows**: run the `Streami-*-windows-x64-setup.exe` NSIS installer. The
   release build downloads a static ffmpeg and bundles it for Windows.
 - **Android**: install the `Streami-*-android-arm64.apk` (signed when the
-  Android keystore secrets are configured, otherwise unsigned).
+  Android keystore secrets are configured, otherwise unsigned). Android
+  updates are installed from a new APK.
+- **Desktop updates**: Linux and Windows builds check the latest GitHub Release
+  manifest. Open **Settings → Updates** to check, download and install a signed
+  update; Streami restarts after installing.
 - **macOS**: Tauri bundle targets are configured, but macOS is not built by the
   release workflow and has not been verified.
 
@@ -136,7 +142,8 @@ to torrent peers and trackers, plus the public catalog and subtitle services
 used by Browse and subtitle search (Cinemeta, Torrentio, AniList, OpenSubtitles)
 and their poster image hosts. Catalog, anime and Torrentio responses are cached
 in memory for a short time to make navigation faster. Converted-video,
-codec-probe and stream caches can be cleared in Settings.
+codec-probe and stream caches can be cleared in Settings; codec-probe entries
+older than 30 days are pruned automatically.
 
 ## Settings
 
@@ -150,6 +157,7 @@ codec-probe and stream caches can be cleared in Settings.
 - Subtitle position, sync, size and background
 - Remember volume
 - Cache management (converted videos, codec probes, stream cache)
+- Updates (check for and install signed desktop updates)
 - Addons (optional subtitle translation)
 
 ## Addons
@@ -182,7 +190,7 @@ translates the active subtitle track on demand; see
 
 - Node 22+ and Rust (stable)
 - Linux: WebKitGTK 4.1 and Tauri build dependencies, for example on Ubuntu:
-  `sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils`
+  `sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils`
 - Install JS dependencies with `npm install` (or `bun install`; the committed
   lockfile is `bun.lock`).
 
@@ -211,7 +219,7 @@ conversion works in the packaged app on Linux x64.
 ```bash
 npm run check:versions
 cargo check --offline --manifest-path src-tauri/Cargo.toml
-cargo test --offline --lib --manifest-path src-tauri/Cargo.toml
+cargo test --offline --manifest-path src-tauri/Cargo.toml
 node --check src/renderer/tauri-shim.js
 node --check src/renderer/app.js
 npm test
@@ -229,10 +237,17 @@ Android debug APK build.
 `.github/workflows/release.yml` builds the Linux AppImage, Windows NSIS
 installer and Android arm64 APK for tags matching `v*` (for example
 `v0.1.0`), verifies that the tag matches the app version, and publishes a
-GitHub Release with checksums. The Windows job downloads a static ffmpeg into
-`vendor/ffmpeg/win32-x64/` before building. If
-`TAURI_SIGNING_PRIVATE_KEY` is configured as a repository secret, the Linux
-release also produces signed updater artifacts.
+GitHub Release with checksums and `latest.json`. The Windows job downloads a
+static ffmpeg into `vendor/ffmpeg/win32-x64/` before building.
+
+Desktop auto-update requires the `TAURI_SIGNING_PRIVATE_KEY` repository secret
+(the matching public key is in `src-tauri/tauri.conf.json`; set
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` too if the key has a password). The Linux
+and Windows jobs sign their updater artifacts, and the release job runs
+`scripts/generate-update-manifest.mjs` to build `latest.json` from the
+signatures. Without the signing secret the release workflow fails rather than
+publishing an unsigned update manifest. Android updates are installed from the
+APK.
 
 All three version files (`package.json`, `src-tauri/Cargo.toml` and
 `src-tauri/tauri.conf.json`) must stay in sync; `npm run check:versions`

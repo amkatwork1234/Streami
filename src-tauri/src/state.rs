@@ -29,6 +29,8 @@ const MAX_SNAPSHOT_FILES: usize = 500;
 const QUEUE_READY_GRACE_SECONDS: i64 = 15;
 const PROGRESS_SAVE_THROTTLE_SECONDS: u64 = 15;
 const PROBE_SAVE_THROTTLE_SECONDS: u64 = 2;
+const PROBE_CACHE_TTL_SECONDS: i64 = 30 * 24 * 60 * 60;
+const PROBE_CACHE_PRUNE_INTERVAL_SECONDS: u64 = 6 * 60 * 60;
 const LIBRARY_EXISTS_TTL_SECONDS: u64 = 3;
 
 fn download_limit_bps(kbps: u32) -> Option<NonZeroU32> {
@@ -212,6 +214,7 @@ pub struct AppState {
   probe_cache_dirty: AtomicBool,
   probe_cache_generation: AtomicU64,
   last_probe_save: Mutex<Option<Instant>>,
+  last_probe_prune: Mutex<Option<Instant>>,
   file_exists_cache: ExistenceCache,
   pub token: String,
   pub media_base: String,
@@ -224,6 +227,24 @@ pub struct AppState {
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn prune_probe_cache_map(probes: &mut HashMap<String, Probe>, now: i64) -> bool {
+  let cutoff = now.saturating_sub(PROBE_CACHE_TTL_SECONDS);
+  let mut changed = false;
+  probes.retain(|_, probe| match probe.probed_at {
+    Some(timestamp) if timestamp < cutoff => {
+      changed = true;
+      false
+    }
+    Some(_) => true,
+    None => {
+      probe.probed_at = Some(now);
+      changed = true;
+      true
+    }
+  });
+  changed
 }
 
 fn is_transcode_cache_name(name: &str, prefix: &str) -> bool {
@@ -400,10 +421,11 @@ impl AppState {
     let _ = persisted.save(&data_dir);
     let progress = persisted.stream_progress.clone();
     let settings = AppSettings::load(&data_dir);
-    let probes = std::fs::read_to_string(data_dir.join("probe-cache.json"))
+    let mut probes = std::fs::read_to_string(data_dir.join("probe-cache.json"))
       .ok()
       .and_then(|raw| serde_json::from_str::<HashMap<String, Probe>>(&raw).ok())
       .unwrap_or_default();
+    let probe_cache_changed = prune_probe_cache_map(&mut probes, Utc::now().timestamp());
     Self {
       session: OnceCell::new(),
       torrents: Mutex::new(HashMap::new()),
@@ -422,9 +444,10 @@ impl AppState {
       finalizing: Mutex::new(HashSet::new()),
       last_snapshot: Mutex::new(None),
       last_progress_save: Mutex::new(None),
-      probe_cache_dirty: AtomicBool::new(false),
+      probe_cache_dirty: AtomicBool::new(probe_cache_changed),
       probe_cache_generation: AtomicU64::new(0),
       last_probe_save: Mutex::new(None),
+      last_probe_prune: Mutex::new(Some(Instant::now())),
       file_exists_cache: ExistenceCache::new(Duration::from_secs(LIBRARY_EXISTS_TTL_SECONDS)),
       token,
       media_base,
@@ -540,6 +563,25 @@ impl AppState {
         let generation = self.probe_cache_generation.load(Ordering::SeqCst);
         self.write_probe_cache_text(text, generation);
       }
+    }
+  }
+
+  pub async fn prune_probe_cache_if_due(&self) {
+    let due = lock(&self.last_probe_prune)
+      .map(|last| last.elapsed() >= Duration::from_secs(PROBE_CACHE_PRUNE_INTERVAL_SECONDS))
+      .unwrap_or(true);
+    if !due {
+      return;
+    }
+    *lock(&self.last_probe_prune) = Some(Instant::now());
+    let changed = {
+      let mut probes = self.probes.lock().await;
+      prune_probe_cache_map(&mut probes, Utc::now().timestamp())
+    };
+    if changed {
+      self.probe_cache_generation.fetch_add(1, Ordering::SeqCst);
+      self.probe_cache_dirty.store(true, Ordering::SeqCst);
+      self.persist_probe_cache(true).await;
     }
   }
 
@@ -1197,7 +1239,9 @@ impl AppState {
     if let Some(value) = &probe {
       {
         let mut probes = self.probes.lock().await;
-        probes.insert(cache_key.to_string(), value.clone());
+        let mut cached = value.clone();
+        cached.probed_at = Some(Utc::now().timestamp());
+        probes.insert(cache_key.to_string(), cached);
         self.probe_cache_generation.fetch_add(1, Ordering::SeqCst);
         self.probe_cache_dirty.store(true, Ordering::SeqCst);
       }
@@ -4233,6 +4277,7 @@ mod tests {
       season: Some(1),
       episode: Some(7),
       year: Some(2008),
+      probed_at: None,
     };
     let merged = parsed_media_with_probe(parsed, &probe);
     assert_eq!(merged.title, "The Mentalist");
@@ -4257,6 +4302,7 @@ mod tests {
       season: None,
       episode: None,
       year: None,
+      probed_at: None,
     };
     let merged = parsed_media_with_probe(parsed, &probe);
     assert_eq!(merged.title, "The Mentalist");
@@ -4280,6 +4326,7 @@ mod tests {
       season: None,
       episode: None,
       year: Some(1994),
+      probed_at: None,
     };
     let merged = parsed_media_with_probe(parsed, &probe);
     assert_eq!(merged.title, "From Beijing with Love");
@@ -4472,6 +4519,7 @@ mod tests {
         season: None,
         episode: None,
         year: None,
+        probed_at: None,
       },
     );
     let result = state.delete_library_item(&id).await.unwrap();
@@ -4573,6 +4621,7 @@ mod tests {
         season: None,
         episode: None,
         year: None,
+        probed_at: None,
       },
     );
     state.remove_torrent("hash").await.unwrap();
@@ -4656,6 +4705,61 @@ exit 0
     let flushed = std::fs::read_to_string(&cache_path).unwrap();
     assert!(flushed.contains("probe-key-1"));
     assert!(flushed.contains("probe-key-2"));
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[tokio::test]
+  async fn prunes_stale_probe_cache_entries() {
+    let root = std::env::temp_dir().join(format!("streami-probe-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let now = Utc::now().timestamp();
+    let mut cache = HashMap::new();
+    cache.insert(
+      "stale".to_string(),
+      Probe {
+        probed_at: Some(now - PROBE_CACHE_TTL_SECONDS - 60),
+        ..Default::default()
+      },
+    );
+    cache.insert(
+      "recent".to_string(),
+      Probe {
+        probed_at: Some(now - 60),
+        ..Default::default()
+      },
+    );
+    cache.insert("legacy".to_string(), Probe::default());
+    std::fs::write(
+      data_dir.join("probe-cache.json"),
+      serde_json::to_string(&cache).unwrap(),
+    )
+    .unwrap();
+    let state = AppState::new(
+      None,
+      data_dir.clone(),
+      download_dir,
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    );
+    {
+      let probes = state.probes.lock().await;
+      assert!(!probes.contains_key("stale"));
+      assert!(probes.contains_key("recent"));
+      assert!(probes.get("legacy").unwrap().probed_at.unwrap() >= now);
+    }
+    state.flush_probe_cache().await;
+    let saved: HashMap<String, Probe> = serde_json::from_str(
+      &std::fs::read_to_string(data_dir.join("probe-cache.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(!saved.contains_key("stale"));
+    assert!(saved.contains_key("recent"));
+    assert!(saved["legacy"].probed_at.is_some());
     let _ = std::fs::remove_dir_all(&root);
   }
 

@@ -3940,6 +3940,20 @@ body.is-player-fullscreen .subtitle-bar {
   font-size: 12px;
 }
 
+.settings-detail.is-error {
+  color: var(--red-ink);
+}
+
+.update-progress {
+  margin-top: 8px;
+}
+
+.update-notes {
+  margin-top: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .settings-actions {
   display: flex;
   justify-content: flex-end;

@@ -30,7 +30,7 @@ pub struct SubtitleTrack {
   pub language: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Probe {
   #[serde(rename = "videoCodec", default)]
   pub video_codec: Option<String>,
@@ -62,6 +62,8 @@ pub struct Probe {
   pub episode: Option<u32>,
   #[serde(default)]
   pub year: Option<u32>,
+  #[serde(rename = "probedAt", default)]
+  pub probed_at: Option<i64>,
 }
 
 struct StreamInfo {
@@ -400,6 +402,7 @@ fn parse_probe(text: &str) -> Option<Probe> {
     season,
     episode,
     year,
+    probed_at: None,
   })
 }
 

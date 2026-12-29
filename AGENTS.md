@@ -37,7 +37,7 @@ npm run check:versions
 
 # Rust checks/tests
 cargo check --offline --manifest-path src-tauri/Cargo.toml
-cargo test --offline --lib --manifest-path src-tauri/Cargo.toml
+cargo test --offline --manifest-path src-tauri/Cargo.toml
 
 # Renderer syntax
 node --check src/renderer/tauri-shim.js
@@ -50,7 +50,7 @@ npm run test:player
 
 There is no linter or typechecker. Use `node --check` for JS and `cargo check`
 for Rust. Linux builds need WebKitGTK 4.1 and the Tauri build dependencies
-(`libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils`).
+(`libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils`).
 
 ## File map
 
@@ -67,6 +67,7 @@ for Rust. Linux builds need WebKitGTK 4.1 and the Tauri build dependencies
 | `src-tauri/src/media.rs` | Token-protected local HTTP media server: torrent/transcode/local/poster/thumb/addon routes. |
 | `src-tauri/src/addons.rs` | Optional addon package validation, install/enable, host-allowlisted fetch proxy. |
 | `src-tauri/src/desktop.rs` | Magnet protocol registration, single-instance forwarding, tray, window bounds, desktop integration. |
+| `src-tauri/src/updater.rs` | Desktop auto-update commands: check GitHub Release manifest, download/install signed update, progress events, restart. |
 | `src-tauri/src/player.rs` | Native mobile player plugin bridge (desktop builds use the HTML video players). |
 | `src/renderer/index.html` | Static markup for Browse / Player / Library / Watch / Settings, dialogs, icon sprite, meta CSP. |
 | `src/renderer/app.js` | Vanilla JS UI state, IPC calls, rendering, players, subtitles, addons, catalog/anime views. |
@@ -78,8 +79,9 @@ for Rust. Linux builds need WebKitGTK 4.1 and the Tauri build dependencies
 | `src-tauri/gen/android/` | Generated Android project, including the native `StreamiPlayerPlugin.kt` used by the APK build. |
 | `src-tauri/capabilities/default.json` | Tauri capability permissions for the main window. |
 | `scripts/check-versions.mjs` | Verifies package/Cargo/Tauri versions match. |
+| `scripts/generate-update-manifest.mjs` | Builds release `latest.json` from Linux/Windows updater artifacts and signatures. |
 | `.github/workflows/ci.yml` | Desktop checks (version alignment, renderer syntax, smoke test, `cargo check`, `cargo test`) and Android debug APK build. |
-| `.github/workflows/release.yml` | Tag/manual Linux AppImage, Windows NSIS installer and Android arm64 APK release, version/tag validation, checksums, optional signed updater artifacts. |
+| `.github/workflows/release.yml` | Tag/manual Linux AppImage, Windows NSIS installer and Android arm64 APK release, version/tag validation, checksums, signed updater artifacts and `latest.json`. |
 | `vendor/ffmpeg/linux-x64/` | Bundled static ffmpeg and its `LICENSE`; copied as a Tauri resource. |
 | `addons/` | Optional addon packages and build script; default build ships no enabled addon. |
 | `test/smoke.mjs` | Legacy Electron service smoke test (`npm test`). |
@@ -122,9 +124,10 @@ Inside `dataDir`:
   converted Library video. The size/mtime suffix invalidates the cache when the
   source changes.
 - `probe-cache.json`: ffmpeg codec probe results (codecs, duration, audio
-  tracks, subtitle streams, embedded tags) keyed by media id. Writes are
-  throttled (2 s) and flushed by the tick loop, on exit, and at metadata-match
-  boundaries.
+  tracks, subtitle streams, embedded tags) keyed by media id. Entries store a
+  `probedAt` unix timestamp; entries older than 30 days are pruned on startup
+  and periodically by the tick loop. Writes are throttled (2 s) and flushed by
+  the tick loop, on exit, and at metadata-match boundaries.
 - `settings.json`: `closeToTray`, `maxActiveDownloads`, `downloadLimitKbps`,
   `autoMatchLocal`, `hardwareTranscode`, `windowBounds`, `enabledAddons`,
   `addonSettings`. The renderer keeps theme, preferred subtitle language,
@@ -299,6 +302,12 @@ Environment variables:
   Settings include close-to-tray (tray icon Show/Quit; refused if no tray),
   max active downloads, download speed limit, auto-match local videos,
   hardware transcoding, subtitle preferences, volume, theme, and addons.
+- **Auto-update**: desktop builds use `tauri-plugin-updater` with the public
+  key and GitHub `latest.json` endpoint in `tauri.conf.json`. The renderer
+  silently checks on startup and exposes **Settings → Updates** for manual
+  checks and installs. `check_for_update` returns version/notes; `install_update`
+  downloads and verifies the signed artifact, emits `update:progress` events,
+  installs, and restarts. Android shows an APK-install note instead.
 - **Renderer navigation**: five views: Browse (`view-discover`), Player
   (`view-player`, transient), Library (`view-library`), Watch
   (`view-watch`), Settings (`view-settings`). Playback uses
@@ -329,9 +338,11 @@ Environment variables:
    absolute `localPath` whose basename has a video extension, and deleting a
    local entry never unlinks the source file or sidecar subtitles.
 3. **Probe cache compatibility**: `Probe` fields must stay serde-default so old
-   `probe-cache.json` files still load. Probe writes are throttled (2 s) and
-   flushed by the tick loop/exit/match boundaries; removals persist immediately.
-   Keep the generation/dirty tracking so concurrent probes cannot lose a flush.
+   `probe-cache.json` files still load. Entries without `probedAt` are stamped
+   on load; entries older than 30 days are pruned. Probe writes are throttled
+   (2 s) and flushed by the tick loop/exit/match boundaries; removals persist
+   immediately. Keep the generation/dirty tracking so concurrent probes cannot
+   lose a flush.
 4. **Library existence cache**: `snapshot()` uses a 3-second existence cache
    for video/poster checks. Invalidate/clear it on library/poster mutations so
    deleted or newly added files reflect promptly.
@@ -363,11 +374,18 @@ Environment variables:
 12. **Style**: follow existing code style: 2-space indent, no semicolons, single
     quotes in JS, plain functions, no new dependencies unless needed. Keep
     user-facing text short and simple.
+13. **Updater signing**: desktop auto-update requires signed artifacts. Keep the
+    updater public key in `tauri.conf.json` in sync with the
+    `TAURI_SIGNING_PRIVATE_KEY` GitHub secret; never commit the private key.
+    Release builds must fail if the signing secret is missing. `latest.json`
+    signatures must match the uploaded artifacts, and `requireSignedVersion`
+    must stay enabled.
 
 ## Environment traps on this machine
 
 - **Linux WebKitGTK deps**: Tauri builds need `libwebkit2gtk-4.1-dev`,
-  `libappindicator3-dev`, `librsvg2-dev`, `patchelf`, `xdg-utils`.
+  `build-essential`, `curl`, `wget`, `file`, `libxdo-dev`, `libssl-dev`,
+  `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`, `xdg-utils`.
 - **VPN / P2P slowdown**: a VPN can slow or block peer-to-peer traffic. When
   debugging slow loading, check `ip route`, `pgrep -a openvpn`, and test
   without the VPN. Do not disable the user's VPN without asking.
@@ -384,7 +402,7 @@ Environment variables:
 
 - **Rust backend**: `cargo test --offline --lib --manifest-path src-tauri/Cargo.toml`.
   Tests cover ffmpeg parsing/hardware detection, catalog/anime response caching,
-  TTL cache expiry/eviction, probe cache throttling/flush, existence cache
+  TTL cache expiry/eviction, probe cache throttling/flush/pruning, existence cache
   expiry/invalidation, metadata matching, local folder import, download
   pause/resume/queue, progress save throttling, cache cleanup, and legacy
   service behavior.
@@ -407,15 +425,17 @@ Environment variables:
   `cargo check` and `cargo test` on pushes/PRs, plus an Android debug APK build.
 - `.github/workflows/release.yml` runs for `v*` tags or manual dispatch:
   validates the tag against the app version, builds the Linux AppImage, Windows
-  NSIS installer and Android arm64 APK, collects checksums, and publishes a
-  GitHub Release. The Windows job downloads a static ffmpeg into
-  `vendor/ffmpeg/win32-x64/` before building. If
-  `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` secrets are
-  set, the Linux build uses `createUpdaterArtifacts` and collects the signed
-  updater artifacts. Android signing uses `ANDROID_KEYSTORE_BASE64`,
+  NSIS installer and Android arm64 APK, collects checksums and `latest.json`,
+  and publishes a GitHub Release. The Windows job downloads a static ffmpeg into
+  `vendor/ffmpeg/win32-x64/` before building. Desktop builds require the
+  `TAURI_SIGNING_PRIVATE_KEY` / optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+  secrets: Linux and Windows builds enable `createUpdaterArtifacts`, collect
+  their `.sig` files, and `scripts/generate-update-manifest.mjs` creates
+  `latest.json` for the GitHub `latest` endpoint. The workflow fails if the
+  signing key is missing. Android signing uses `ANDROID_KEYSTORE_BASE64`,
   `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
   `ANDROID_KEY_PASSWORD` when configured; otherwise the APK is unsigned.
-  Auto-update plugin/endpoint wiring is not yet implemented.
+  Android updates are installed from a new APK (no in-app updater).
 - Git: remote `origin` is `git@github.com:amkatwork1234/Streami.git`, branch
   `main`. Only commit or push when the user asks.
 
@@ -434,8 +454,9 @@ Environment variables:
   files; streaming torrents expose sidecar files only. ASS/SSA styling is
   flattened to WebVTT. One subtitle track is active at a time. Online search
   depends on opensubtitles-v3.strem.io and title resolution.
-- **Probe cache**: writes are throttled and stale entries are pruned on
-  removal/clear paths, but there is no time-based prune yet.
+- **Probe cache**: writes are throttled; stale entries are pruned on
+  removal/clear paths and entries older than 30 days are pruned on startup and
+  periodically by the tick loop.
 - **Stream-only sessions** are not persisted in `state.json`; only downloads
   and Library items survive restart. Torrent-file progress is kept in
   `streamProgress`.
@@ -448,5 +469,6 @@ Environment variables:
 - **Performance**: snapshots are deduped and emitted every 1 s while busy / 4 s
   idle; renderer caches torrent cards and skips unchanged DOM text. Large
   libraries have not been profiled.
-- **Auto-update** is not wired yet; release workflow is prepared to emit signed
-  updater artifacts when signing secrets are configured.
+- **Auto-update**: desktop updates require the updater signing secret in CI and
+  a published `latest.json`; Android has no in-app updater and updates by
+  installing a new APK.

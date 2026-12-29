@@ -138,6 +138,17 @@
       pending: new Set(),
       addonSettings: {}
     },
+    update: {
+      checking: false,
+      installing: false,
+      info: null,
+      error: null,
+      stage: null,
+      downloaded: 0,
+      total: null,
+      percent: null,
+      renderScheduled: false
+    },
     addons: {
       items: [],
       loading: false,
@@ -5709,6 +5720,7 @@
             <div class="section-head"><h2>Addons</h2><span class="section-meta">${state.addons.loading ? 'Loading…' : ''}</span></div>
             ${renderAddonsCard()}
           </section>
+          ${renderUpdateCard()}
         </div>`
       return
     }
@@ -5746,6 +5758,8 @@
           ${renderAddonsCard()}
         </section>
 
+        ${renderUpdateCard()}
+
         <section class="settings-card">
           <div class="section-head"><h2>About</h2></div>
           <div class="settings-row">
@@ -5753,6 +5767,155 @@
           </div>
         </section>
       </div>`
+  }
+
+  function scheduleUpdateRender () {
+    const update = state.update
+    if (update.renderScheduled) return
+    update.renderScheduled = true
+    const run = () => {
+      update.renderScheduled = false
+      if (state.view === 'settings') renderSettingsView()
+    }
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
+    else setTimeout(run, 50)
+  }
+
+  function updateStatusText () {
+    const update = state.update
+    const version = state.snapshot?.app?.version || ''
+    if (update.installing) {
+      if (update.stage === 'downloading') {
+        const percent = Number.isFinite(update.percent) ? Math.round(update.percent) : null
+        return percent == null ? 'Downloading update…' : `Downloading update… ${percent}%`
+      }
+      if (update.stage === 'installing') return 'Installing update…'
+      if (update.stage === 'restarting') return 'Restarting Streami…'
+      return 'Preparing update…'
+    }
+    if (update.checking) return 'Checking for updates…'
+    if (update.error) return update.error
+    if (update.info?.available) return `Version ${update.info.version} is available.`
+    if (update.info) return `You're on the latest version (${update.info.currentVersion || version}).`
+    return version ? `Current version ${version}.` : 'Check for a newer version of Streami.'
+  }
+
+  function renderUpdateCard () {
+    const update = state.update
+    if (api?.platform === 'android') {
+      return `
+        <section class="settings-card">
+          <div class="section-head"><h2>Updates</h2></div>
+          <div class="settings-row">
+            <div class="settings-row-text"><strong>App updates</strong><span class="settings-detail">Install a new APK to update Streami on Android.</span></div>
+          </div>
+        </section>`
+    }
+    const busy = update.checking || update.installing
+    const available = Boolean(update.info?.available)
+    const buttonLabel = update.installing
+      ? (update.stage === 'installing' ? 'Installing…' : update.stage === 'restarting' ? 'Restarting…' : 'Downloading…')
+      : update.checking
+        ? 'Checking…'
+        : available
+          ? 'Install update'
+          : 'Check for updates'
+    const action = available ? 'install-update' : 'check-updates'
+    const disabled = busy ? ' disabled' : ''
+    const percent = Number.isFinite(update.percent) ? Math.max(0, Math.min(100, update.percent)) : null
+    const progress = update.installing && update.stage === 'downloading' && percent != null
+      ? `<div class="progress update-progress"><span style="width:${percent}%"></span></div>`
+      : ''
+    const notes = available && update.info?.body && !update.installing
+      ? `<p class="field-hint update-notes">${esc(update.info.body)}</p>`
+      : ''
+    const errorClass = update.error ? ' is-error' : ''
+    return `
+      <section class="settings-card">
+        <div class="section-head"><h2>Updates</h2></div>
+        <div class="settings-row">
+          <div class="settings-row-text">
+            <strong>App updates</strong>
+            <span class="settings-detail${errorClass}">${esc(updateStatusText())}</span>
+          </div>
+          <button class="btn ${available && !update.installing ? 'btn-primary' : 'btn-secondary'} btn-sm" type="button" data-action="${action}"${disabled}>${esc(buttonLabel)}</button>
+        </div>
+        ${progress}
+        ${notes}
+      </section>`
+  }
+
+  function notifyAvailableUpdate (info) {
+    if (!info?.available || !info.version) return
+    try {
+      const key = 'streami:update-notified'
+      if (localStorage.getItem(key) === info.version) return
+      localStorage.setItem(key, info.version)
+    } catch {}
+    showToast(`Streami ${info.version} is available in Settings.`, 'info')
+  }
+
+  async function checkForUpdates ({ silent = false } = {}) {
+    const update = state.update
+    if (update.checking || update.installing) return
+    if (typeof api?.checkForUpdate !== 'function') {
+      if (!silent) {
+        update.error = 'Updates are not available in this build.'
+        renderSettingsView()
+      }
+      return
+    }
+    update.checking = true
+    update.error = null
+    if (!silent) renderSettingsView()
+    try {
+      const info = await invoke('checkForUpdate')
+      update.info = info
+      update.error = null
+      if (info?.available) {
+        if (silent) notifyAvailableUpdate(info)
+        else showToast(`Streami ${info.version} is available.`, 'info')
+      } else if (!silent) {
+        showToast('Streami is up to date.', 'success')
+      }
+    } catch (error) {
+      if (!silent) {
+        update.info = null
+        update.error = error.message
+        showToast(error.message, 'error')
+      }
+    } finally {
+      update.checking = false
+      if (state.view === 'settings') renderSettingsView()
+    }
+  }
+
+  async function installUpdate () {
+    const update = state.update
+    if (update.installing || update.checking) return
+    if (!update.info?.available) {
+      await checkForUpdates()
+      return
+    }
+    update.installing = true
+    update.stage = 'downloading'
+    update.downloaded = 0
+    update.total = null
+    update.percent = 0
+    update.error = null
+    renderSettingsView()
+    try {
+      await invoke('installUpdate')
+      update.stage = 'restarting'
+      scheduleUpdateRender()
+    } catch (error) {
+      update.installing = false
+      update.stage = null
+      update.percent = null
+      update.error = error.message
+      renderSettingsView()
+      showToast(error.message, 'error')
+    }
   }
 
   // ---------------------------------------------------------------- actions
@@ -6770,6 +6933,12 @@
       case 'reload-cache-info':
         loadCacheInfo()
         break
+      case 'check-updates':
+        await checkForUpdates()
+        break
+      case 'install-update':
+        await installUpdate()
+        break
       case 'reload-addons':
         loadAddons()
         break
@@ -7459,6 +7628,22 @@
       if (notice?.message) showToast(notice.message, notice.kind || 'info')
     })
 
+    if (typeof api.onUpdateProgress === 'function') {
+      api.onUpdateProgress((payload) => {
+        const update = state.update
+        if (!payload || !update.installing) return
+        if (typeof payload.stage === 'string') update.stage = payload.stage
+        if (Number.isFinite(payload.downloaded)) update.downloaded = payload.downloaded
+        if (Number.isFinite(payload.total)) update.total = payload.total
+        if (Number.isFinite(payload.percent)) update.percent = payload.percent
+        else if (Number.isFinite(update.downloaded) && Number.isFinite(update.total) && update.total > 0) {
+          update.percent = (update.downloaded / update.total) * 100
+        }
+        if (payload.stage === 'installing' || payload.stage === 'restarting') update.percent = 100
+        scheduleUpdateRender()
+      })
+    }
+
     api.onOpenMagnet((magnet) => {
       openExternalMagnet(magnet).catch((error) => {
         showToast(error?.message || 'Could not add this magnet link.', 'error')
@@ -7495,6 +7680,9 @@
     }
     await loadAppSettings()
     loadAddons().catch(() => {})
+    if (api.platform !== 'android' && typeof api.checkForUpdate === 'function') {
+      checkForUpdates({ silent: true }).catch(() => {})
+    }
   }
 
   init()
