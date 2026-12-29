@@ -501,6 +501,7 @@ async fn online_subtitles_search_and_load_with_mock_service() -> anyhow::Result<
       &target,
       &OnlineSubtitleOptions {
         hint: Some(hint.to_string()),
+        query: None,
         preferred_language: Some("en".to_string()),
         imdb_id: None,
         imdb_type: None,
@@ -530,6 +531,7 @@ async fn online_subtitles_search_and_load_with_mock_service() -> anyhow::Result<
       &target,
       &OnlineSubtitleOptions {
         hint: Some(hint.to_string()),
+        query: None,
         preferred_language: Some("fr".to_string()),
         imdb_id: None,
         imdb_type: None,
@@ -548,6 +550,7 @@ async fn online_subtitles_search_and_load_with_mock_service() -> anyhow::Result<
       &target,
       &OnlineSubtitleOptions {
         hint: Some("whatever".to_string()),
+        query: None,
         preferred_language: Some("en".to_string()),
         imdb_id: Some("tt0133093".to_string()),
         imdb_type: Some("movie".to_string()),
@@ -562,6 +565,7 @@ async fn online_subtitles_search_and_load_with_mock_service() -> anyhow::Result<
       &target,
       &OnlineSubtitleOptions {
         hint: Some("Breaking.Bad.S01E02.1080p.mkv".to_string()),
+        query: None,
         preferred_language: Some("en".to_string()),
         imdb_id: Some("tt0903747".to_string()),
         imdb_type: Some("series".to_string()),
@@ -580,6 +584,7 @@ async fn online_subtitles_search_and_load_with_mock_service() -> anyhow::Result<
       &target,
       &OnlineSubtitleOptions {
         hint: Some("Breaking.Bad.S01E02.1080p.mkv".to_string()),
+        query: None,
         preferred_language: Some("en".to_string()),
         imdb_id: None,
         imdb_type: None,
@@ -594,6 +599,7 @@ async fn online_subtitles_search_and_load_with_mock_service() -> anyhow::Result<
       &target,
       &OnlineSubtitleOptions {
         hint: Some("zzzz".to_string()),
+        query: None,
         preferred_language: Some("en".to_string()),
         imdb_id: None,
         imdb_type: None,
@@ -609,6 +615,7 @@ async fn online_subtitles_search_and_load_with_mock_service() -> anyhow::Result<
       &target,
       &OnlineSubtitleOptions {
         hint: Some("whatever".to_string()),
+        query: None,
         preferred_language: Some("en".to_string()),
         imdb_id: Some("tt0000000".to_string()),
         imdb_type: Some("movie".to_string()),

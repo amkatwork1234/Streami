@@ -453,6 +453,7 @@ async fn library_downloads_local_media_poster_and_progress() -> anyhow::Result<(
     &json!({ "kind": "library", "id": entry_id }),
     12.0,
     Some(120.0),
+    true,
   );
   assert_eq!(progress["saved"], true);
   let snapshot = env.state.snapshot();
@@ -479,6 +480,7 @@ async fn library_downloads_local_media_poster_and_progress() -> anyhow::Result<(
     &json!({ "kind": "library", "id": entry_id }),
     118.0,
     Some(120.0),
+    true,
   );
   assert_eq!(cleared["saved"], false);
   let snapshot = env.state.snapshot();

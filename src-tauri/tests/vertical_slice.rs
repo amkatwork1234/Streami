@@ -283,6 +283,7 @@ async fn vertical_slice_add_magnet_stream_probe_transcode() -> anyhow::Result<()
     &json!({ "kind": "torrent", "infoHash": mp4_hash, "fileIndex": 0 }),
     12.0,
     Some(120.0),
+    true,
   );
   assert_eq!(progress["saved"], true);
   let snapshot = state.snapshot();
