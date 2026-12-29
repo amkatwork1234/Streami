@@ -141,6 +141,7 @@
     getState: () => call('get_state'),
     openDownloadsFolder: () => call('open_downloads_folder'),
     openDataFolder: () => call('open_data_folder'),
+    openTorrentFolder: (infoHash) => call('open_torrent_folder', { infoHash }),
     cacheInfo: () => call('get_cache_info'),
     clearCache: (target, options) => call('clear_cache', { target, options: options || null }),
     toggleSavedTitle: (item, list) => call('toggle_saved_title', { item, list }),
@@ -152,12 +153,19 @@
     downloadFiles: (infoHash, fileIndices) => call('download_files', { infoHash, fileIndices }),
     pauseDownload: (infoHash) => call('pause_download', { infoHash }),
     resumeDownload: (infoHash) => call('resume_download', { infoHash }),
+    pauseAllDownloads: () => call('pause_all_downloads'),
+    resumeAllDownloads: () => call('resume_all_downloads'),
     moveDownloadInQueue: (infoHash, direction) => call('move_download_in_queue', { infoHash, direction }),
     retryDownload: (infoHash) => call('retry_download', { infoHash }),
     retryPeers: (infoHash) => call('retry_peers', { infoHash }),
     removeTorrent: (infoHash) => call('remove_torrent', { infoHash }),
     deleteLibraryItem: (id) => call('delete_library_item', { id }),
     showLibraryItemInFolder: (id) => call('show_library_item_in_folder', { id }),
+    matchLibraryMetadata: (id) => call('match_library_metadata', { id }),
+    matchUnmatchedLibraryMetadata: () => call('match_unmatched_library_metadata'),
+    libraryMetadataCandidates: (id) => call('library_metadata_candidates', { id }),
+    applyLibraryMetadata: (id, candidate) => call('apply_library_metadata', { id, candidate }),
+    clearLibraryMetadata: (id) => call('clear_library_metadata', { id }),
     listSubtitles: (target) => call('list_subtitles', { target }),
     searchOnlineSubtitles: (target, options) => call('search_online_subtitles', {
       target,
@@ -173,10 +181,40 @@
     setFullscreen: (value) => call('set_fullscreen', { value: Boolean(value) }),
     getAppSettings: () => call('get_app_settings'),
     setAppSettings: (patch) => call('set_app_settings', { patch }),
+    listAddons: () => call('list_addons'),
+    readAddon: (id) => call('read_addon', { id }),
+    installAddon: () => call('install_addon'),
+    removeAddon: (id) => call('remove_addon', { id }),
+    setAddonEnabled: (id, enabled) => call('set_addon_enabled', { id, enabled: Boolean(enabled) }),
+    addonFetch: (addonId, url, method, headers, body) => call('addon_fetch', {
+      addonId,
+      url,
+      method: method || 'GET',
+      headers: headers || null,
+      body: body == null ? null : String(body)
+    }),
     windowMinimize: () => call('window_minimize'),
     windowToggleMaximize: () => call('window_toggle_maximize'),
     windowClose: () => call('window_close'),
+    windowStartResize: (direction) => {
+      const getCurrentWindow = tauri.window?.getCurrentWindow
+      if (typeof getCurrentWindow !== 'function') {
+        return Promise.resolve({ ok: false, error: 'Window resizing is not available.' })
+      }
+      try {
+        const win = getCurrentWindow()
+        if (typeof win?.startResizeDragging !== 'function') {
+          return Promise.resolve({ ok: false, error: 'Window resizing is not available.' })
+        }
+        return win.startResizeDragging(direction)
+          .then(() => ({ ok: true, data: null }))
+          .catch((error) => ({ ok: false, error: normalizeError(error) }))
+      } catch (error) {
+        return Promise.resolve({ ok: false, error: normalizeError(error) })
+      }
+    },
     addLocalVideo: () => call('add_local_video'),
+    addLocalFolder: () => call('add_local_folder'),
     getLibraryMediaInfo: (id, options) => call('get_library_media_info', { id, options: options || null }),
     setPlaybackProgress: (target, position, duration) => call('set_playback_progress', {
       target,

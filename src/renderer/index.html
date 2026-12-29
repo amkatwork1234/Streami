@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://images.metahub.space https://s4.anilist.co http://127.0.0.1:*; media-src 'self' http://127.0.0.1:* blob:; font-src 'self'; connect-src 'self' http://127.0.0.1:* ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://images.metahub.space https://s4.anilist.co http://127.0.0.1:*; media-src 'self' http://127.0.0.1:* blob:; frame-src 'self' http://127.0.0.1:*; font-src 'self'; connect-src 'self' http://127.0.0.1:* ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Streami</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -34,8 +34,18 @@
       <path d="m7.5 11 4.5 4.5 4.5-4.5"/>
       <path d="M5 20h14"/>
     </symbol>
+    <symbol id="i-export" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/>
+      <path d="M14 3v5h5"/>
+      <path d="M12 11v6"/>
+      <path d="m9.5 14.5 2.5 2.5 2.5-2.5"/>
+    </symbol>
     <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>
+    </symbol>
+    <symbol id="i-folder-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>
+      <path d="M12 11v5M9.5 13.5h5"/>
     </symbol>
     <symbol id="i-library" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/>
@@ -87,6 +97,12 @@
     <symbol id="i-subtitles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <rect x="3" y="5" width="18" height="14" rx="2.5"/>
       <path d="M6.5 11.5h4M6.5 15h6.5M13.5 11.5H17M15 15h2.5"/>
+    </symbol>
+    <symbol id="i-translate" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 5h9M8.5 5v2.5c0 3.2-2 5.8-4.5 7"/>
+      <path d="M6 9.5c1.2 2.2 3.2 3.8 5.5 4.5"/>
+      <path d="M14 19l3.5-8 3.5 8"/>
+      <path d="M15.2 16.5h4.6"/>
     </symbol>
     <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="12" cy="12" r="8.5"/>
@@ -141,10 +157,14 @@
       <circle cx="12" cy="12" r="9"/>
       <path d="m8.2 12.3 2.6 2.6 5-5.4"/>
     </symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m12 3 1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8L12 3Z"/>
+      <path d="m18.5 15 .8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z"/>
+    </symbol>
   </svg>
 
   <div class="app" id="app">
-    <header class="titlebar">
+    <header class="titlebar" data-tauri-drag-region="deep">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M8.4 5.7v12.6L19 12 8.4 5.7Z" fill="currentColor"/></svg>
@@ -228,7 +248,7 @@
               </div>
               <div class="now-bar">
                 <div class="now-main">
-                  <span class="now-pill"><span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>Now streaming</span>
+                  <span class="now-pill" id="stream-now-pill"><span class="eq" aria-hidden="true"><i></i><i></i><i></i></span><span id="stream-now-label">Now streaming</span></span>
                   <div class="now-titles">
                     <strong id="stream-title">…</strong>
                     <span class="now-sub" id="stream-sub"></span>
@@ -240,6 +260,9 @@
                   <div id="stream-save-slot"></div>
                   <button class="icon-btn" id="stream-download-sub" type="button" data-action="download-video-subtitle" disabled title="Download the video and the selected subtitle" aria-label="Download the video and the selected subtitle">
                     <svg class="icon"><use href="#i-download"></use></svg>
+                  </button>
+                  <button class="icon-btn" id="stream-media-info" type="button" data-action="open-media-info" data-target="stream" title="Media info" aria-label="Media info">
+                    <svg class="icon"><use href="#i-info"></use></svg>
                   </button>
                   <button class="icon-btn" id="stream-pip-button" type="button" data-action="toggle-pip" data-target="stream" title="Picture-in-Picture" aria-label="Picture-in-Picture" aria-pressed="false">
                     <svg class="icon"><use href="#i-pip"></use></svg>
@@ -269,6 +292,12 @@
                   </span>
                   <button class="icon-btn subtitle-save" type="button" id="stream-subtitle-save" data-action="save-subtitle" data-target="stream" disabled title="Save the selected subtitle" aria-label="Save the selected subtitle">
                     <svg class="icon"><use href="#i-download"></use></svg>
+                  </button>
+                  <button class="icon-btn subtitle-translate hidden" type="button" id="stream-subtitle-translate" data-action="toggle-subtitle-translation" data-target="stream" aria-pressed="false" disabled title="Translate subtitles" aria-label="Translate subtitles">
+                    <svg class="icon"><use href="#i-translate"></use></svg>
+                  </button>
+                  <button class="icon-btn subtitle-export hidden" type="button" id="stream-subtitle-export" data-action="export-translated-subtitle" data-target="stream" disabled title="Export translated subtitles" aria-label="Export translated subtitles">
+                    <svg class="icon"><use href="#i-export"></use></svg>
                   </button>
                 </div>
                 <div class="subtitle-group speed-group">
@@ -393,8 +422,14 @@
               <p class="view-sub">Downloaded videos live here. Play them any time, even without a connection.</p>
             </div>
             <div class="library-head-actions">
+              <button class="btn btn-secondary hidden" type="button" id="match-all-library" data-action="match-all-library">
+                <svg class="icon"><use href="#i-sparkles"></use></svg>Match all
+              </button>
               <button class="btn btn-primary" type="button" data-action="add-local-video">
                 <svg class="icon"><use href="#i-file-plus"></use></svg>Add video
+              </button>
+              <button class="btn btn-secondary" type="button" data-action="add-local-folder">
+                <svg class="icon"><use href="#i-folder-plus"></use></svg>Add folder
               </button>
               <button class="btn btn-secondary" type="button" data-action="open-folder">
                 <svg class="icon"><use href="#i-folder"></use></svg>Open folder
@@ -460,6 +495,12 @@
                 <button class="icon-btn subtitle-save" type="button" id="local-subtitle-save" data-action="save-subtitle" data-target="local" disabled title="Save the selected subtitle" aria-label="Save the selected subtitle">
                   <svg class="icon"><use href="#i-download"></use></svg>
                 </button>
+                <button class="icon-btn subtitle-translate hidden" type="button" id="local-subtitle-translate" data-action="toggle-subtitle-translation" data-target="local" aria-pressed="false" disabled title="Translate subtitles" aria-label="Translate subtitles">
+                  <svg class="icon"><use href="#i-translate"></use></svg>
+                </button>
+                <button class="icon-btn subtitle-export hidden" type="button" id="local-subtitle-export" data-action="export-translated-subtitle" data-target="local" disabled title="Export translated subtitles" aria-label="Export translated subtitles">
+                  <svg class="icon"><use href="#i-export"></use></svg>
+                </button>
               </div>
               <div class="subtitle-group speed-group">
                 <svg class="icon subtitle-icon" aria-hidden="true"><use href="#i-speed"></use></svg>
@@ -490,6 +531,9 @@
               <button class="btn btn-secondary hidden" id="watch-next-button" type="button" data-action="next-episode" data-key="local">Next episode</button>
               <button class="btn btn-secondary" id="local-pip-button" type="button" data-action="toggle-pip" data-target="local" title="Picture-in-Picture" aria-label="Picture-in-Picture" aria-pressed="false">
                 <svg class="icon"><use href="#i-pip"></use></svg><span id="local-pip-label">Picture in picture</span>
+              </button>
+              <button class="btn btn-secondary" type="button" data-action="open-media-info" data-target="local">
+                <svg class="icon"><use href="#i-info"></use></svg>Media info
               </button>
               <button class="btn btn-secondary" type="button" data-action="restart-local">
                 <svg class="icon"><use href="#i-retry"></use></svg>Start over
@@ -544,6 +588,33 @@
                 </select>
               </div>
               <div class="settings-row">
+                <div class="settings-row-text"><strong>Download speed limit</strong><span class="settings-detail">Cap total download speed across all torrents. Unlimited by default.</span></div>
+                <select class="settings-select" id="download-limit">
+                  <option value="0">Unlimited</option>
+                  <option value="256">256 KB/s</option>
+                  <option value="512">512 KB/s</option>
+                  <option value="1024">1 MB/s</option>
+                  <option value="2048">2 MB/s</option>
+                  <option value="5120">5 MB/s</option>
+                  <option value="10240">10 MB/s</option>
+                  <option value="20480">20 MB/s</option>
+                </select>
+              </div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Auto-match local videos</strong><span class="settings-detail">Look up title, poster and episode info when you add a local video.</span></div>
+                <label class="switch">
+                  <input type="checkbox" id="auto-match-local">
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <div class="settings-row">
+                <div class="settings-row-text"><strong>Hardware-accelerated transcoding</strong><span class="settings-detail">Use GPU encoding when available; falls back to software automatically.</span></div>
+                <label class="switch">
+                  <input type="checkbox" id="hardware-transcode">
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <div class="settings-row">
                 <div class="settings-row-text"><strong>Preferred subtitle language</strong><span class="settings-detail">Used to pick the default local or online subtitle.</span></div>
                 <select class="settings-select" id="subtitle-language">
                   <option value="">System</option>
@@ -562,6 +633,7 @@
                   <option value="pl">Polish</option>
                   <option value="it">Italian</option>
                   <option value="ar">Arabic</option>
+                  <option value="my">Burmese</option>
                 </select>
               </div>
               <div class="settings-row">
@@ -611,6 +683,17 @@
         </section>
       </main>
     </div>
+  </div>
+
+  <div class="resize-handles" aria-hidden="true">
+    <div class="resize-handle resize-n" data-resize="North"></div>
+    <div class="resize-handle resize-s" data-resize="South"></div>
+    <div class="resize-handle resize-e" data-resize="East"></div>
+    <div class="resize-handle resize-w" data-resize="West"></div>
+    <div class="resize-handle resize-ne" data-resize="NorthEast"></div>
+    <div class="resize-handle resize-nw" data-resize="NorthWest"></div>
+    <div class="resize-handle resize-se" data-resize="SouthEast"></div>
+    <div class="resize-handle resize-sw" data-resize="SouthWest"></div>
   </div>
 
   <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>

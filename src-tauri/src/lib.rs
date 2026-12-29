@@ -1,3 +1,4 @@
+pub mod addons;
 pub mod anime;
 pub mod catalog;
 pub mod desktop;
@@ -206,6 +207,24 @@ async fn resume_download(state: State<'_, Arc<AppState>>, info_hash: String) -> 
 }
 
 #[tauri::command]
+async fn pause_all_downloads(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .pause_all_downloads()
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn resume_all_downloads(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .resume_all_downloads()
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 async fn move_download_in_queue(
   state: State<'_, Arc<AppState>>,
   info_hash: String,
@@ -251,6 +270,119 @@ fn show_library_item_in_folder(state: State<'_, Arc<AppState>>, id: String) -> R
 }
 
 #[tauri::command]
+async fn match_library_metadata(
+  state: State<'_, Arc<AppState>>,
+  id: String,
+) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .match_library_metadata(&id)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn match_unmatched_library_metadata(
+  state: State<'_, Arc<AppState>>,
+) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .match_unmatched_library_metadata()
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn library_metadata_candidates(
+  state: State<'_, Arc<AppState>>,
+  id: String,
+) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .library_metadata_candidates(&id)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn apply_library_metadata(
+  state: State<'_, Arc<AppState>>,
+  id: String,
+  candidate: Value,
+) -> Result<Value, String> {
+  let state = state.inner().clone();
+  state
+    .apply_library_metadata(&id, &candidate)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn clear_library_metadata(
+  state: State<'_, Arc<AppState>>,
+  id: String,
+) -> Result<Value, String> {
+  state
+    .clear_library_metadata(&id)
+    .map_err(|error| error.to_string())
+}
+
+fn maybe_auto_match_local_folder(state: &Arc<AppState>, result: &Value) {
+  if !state.auto_match_local_enabled() {
+    return;
+  }
+  let ids: Vec<String> = result
+    .get("added")
+    .and_then(Value::as_array)
+    .map(|items| {
+      items
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(|value| value.to_string()))
+        .collect()
+    })
+    .unwrap_or_default();
+  if ids.is_empty() {
+    return;
+  }
+  let state = state.clone();
+  tauri::async_runtime::spawn(async move {
+    for id in ids {
+      let still_unmatched = state
+        .library_entry(&id)
+        .map(|entry| entry.entity_id.is_none())
+        .unwrap_or(false);
+      if !still_unmatched {
+        continue;
+      }
+      let _ = state.match_library_metadata(&id).await;
+    }
+  });
+}
+
+fn maybe_auto_match_local(state: &Arc<AppState>, added: &Value) {
+  if !state.auto_match_local_enabled() {
+    return;
+  }
+  let Some(id) = added
+    .get("id")
+    .and_then(Value::as_str)
+    .map(|value| value.to_string())
+  else {
+    return;
+  };
+  let Some(entry) = state.library_entry(&id) else {
+    return;
+  };
+  if entry.entity_id.is_some() {
+    return;
+  }
+  let state = state.clone();
+  tauri::async_runtime::spawn(async move {
+    let _ = state.match_library_metadata(&id).await;
+  });
+}
+
+#[tauri::command]
 fn open_downloads_folder(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
   library::open_directory(&state.download_dir).map_err(|error| error.to_string())?;
   Ok(true)
@@ -259,6 +391,13 @@ fn open_downloads_folder(state: State<'_, Arc<AppState>>) -> Result<bool, String
 #[tauri::command]
 fn open_data_folder(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
   library::open_directory(&state.data_dir).map_err(|error| error.to_string())?;
+  Ok(true)
+}
+
+#[tauri::command]
+fn open_torrent_folder(state: State<'_, Arc<AppState>>, info_hash: String) -> Result<bool, String> {
+  let entry = state.get_entry(&info_hash).map_err(|error| error.to_string())?;
+  library::open_directory(&entry.handle.output_folder()).map_err(|error| error.to_string())?;
   Ok(true)
 }
 
@@ -290,6 +429,7 @@ async fn add_local_video(
     if let Some(object) = result.as_object_mut() {
       object.insert("canceled".to_string(), json!(false));
     }
+    maybe_auto_match_local(state.inner(), &result);
     return Ok(result);
   }
   #[cfg(not(target_os = "android"))]
@@ -320,6 +460,47 @@ async fn add_local_video(
     if let Some(object) = result.as_object_mut() {
       object.insert("canceled".to_string(), json!(false));
     }
+    maybe_auto_match_local(state.inner(), &result);
+    Ok(result)
+  }
+}
+
+#[tauri::command]
+async fn add_local_folder(
+  app: AppHandle,
+  state: State<'_, Arc<AppState>>,
+) -> Result<Value, String> {
+  #[cfg(target_os = "android")]
+  {
+    let _ = &app;
+    let _ = &state;
+    Err("Folder import is not available on Android.".to_string())
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app
+      .dialog()
+      .file()
+      .pick_folder(move |folder_path| {
+        let _ = sender.send(folder_path);
+      });
+    let Some(folder_path) = receiver.await.map_err(|error| error.to_string())? else {
+      return Ok(json!({ "canceled": true }));
+    };
+    let path = folder_path.into_path().map_err(|error| error.to_string())?;
+    let state = state.inner().clone();
+    let scan_state = state.clone();
+    let path_string = path.to_string_lossy().to_string();
+    let result = tokio::task::spawn_blocking(move || scan_state.add_local_folder(&path_string))
+      .await
+      .map_err(|error| error.to_string())?
+      .map_err(|error| error.to_string())?;
+    let mut result = result;
+    if let Some(object) = result.as_object_mut() {
+      object.insert("canceled".to_string(), json!(false));
+    }
+    maybe_auto_match_local_folder(&state, &result);
     Ok(result)
   }
 }
@@ -529,7 +710,11 @@ async fn open_subtitle_file(
 
 #[tauri::command]
 async fn save_subtitle_file(app: AppHandle, payload: Value) -> Result<Value, String> {
-  let text = payload.get("vtt").and_then(Value::as_str).unwrap_or("");
+  let text = payload
+    .get("text")
+    .or_else(|| payload.get("vtt"))
+    .and_then(Value::as_str)
+    .unwrap_or("");
   if text.is_empty() {
     return Err("There is no subtitle to save.".to_string());
   }
@@ -546,10 +731,13 @@ async fn save_subtitle_file(app: AppHandle, payload: Value) -> Result<Value, Str
     .and_then(|value| value.to_str())
     .filter(|value| !value.is_empty())
     .unwrap_or("subtitle.vtt");
-  let default_name = if safe_name.ends_with(".vtt") {
-    safe_name.to_string()
+  let lower_name = safe_name.to_ascii_lowercase();
+  let (default_name, filter_label, filter_ext) = if lower_name.ends_with(".srt") {
+    (safe_name.to_string(), "SubRip subtitle", "srt")
+  } else if lower_name.ends_with(".vtt") {
+    (safe_name.to_string(), "WebVTT subtitle", "vtt")
   } else {
-    format!("{safe_name}.vtt")
+    (format!("{safe_name}.vtt"), "WebVTT subtitle", "vtt")
   };
   let (sender, receiver) = tokio::sync::oneshot::channel();
   app
@@ -557,7 +745,7 @@ async fn save_subtitle_file(app: AppHandle, payload: Value) -> Result<Value, Str
     .file()
     .set_title("Save subtitle")
     .set_file_name(default_name)
-    .add_filter("WebVTT subtitle", &["vtt"])
+    .add_filter(filter_label, &[filter_ext])
     .save_file(move |file_path| {
       let _ = sender.send(file_path);
     });
@@ -602,6 +790,47 @@ async fn set_app_settings(
   let settings = state.update_settings(&patch);
   state.pump_downloads().await;
   Ok(settings)
+}
+
+#[tauri::command]
+fn list_addons(state: State<'_, Arc<AppState>>) -> Vec<addons::AddonInfo> {
+  addons::list(state.inner().as_ref())
+}
+
+#[tauri::command]
+fn read_addon(state: State<'_, Arc<AppState>>, id: String) -> Result<addons::AddonPackage, String> {
+  addons::read(state.inner().as_ref(), &id)
+}
+
+#[tauri::command]
+async fn install_addon(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+  addons::install(&app, state.inner().clone()).await
+}
+
+#[tauri::command]
+fn remove_addon(state: State<'_, Arc<AppState>>, id: String) -> Result<Vec<addons::AddonInfo>, String> {
+  addons::remove(state.inner().as_ref(), &id)
+}
+
+#[tauri::command]
+fn set_addon_enabled(
+  state: State<'_, Arc<AppState>>,
+  id: String,
+  enabled: bool,
+) -> Result<Vec<addons::AddonInfo>, String> {
+  addons::set_enabled(state.inner().as_ref(), &id, enabled)
+}
+
+#[tauri::command]
+async fn addon_fetch(
+  state: State<'_, Arc<AppState>>,
+  addon_id: String,
+  url: String,
+  method: String,
+  headers: Option<Value>,
+  body: Option<String>,
+) -> Result<Value, String> {
+  addons::fetch(state.inner().as_ref(), &addon_id, &url, &method, headers, body).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -779,14 +1008,23 @@ pub fn run() {
       download_files,
       pause_download,
       resume_download,
+      pause_all_downloads,
+      resume_all_downloads,
       move_download_in_queue,
       retry_download,
       retry_peers,
       delete_library_item,
       show_library_item_in_folder,
+      match_library_metadata,
+      match_unmatched_library_metadata,
+      library_metadata_candidates,
+      apply_library_metadata,
+      clear_library_metadata,
       open_downloads_folder,
       open_data_folder,
+      open_torrent_folder,
       add_local_video,
+      add_local_folder,
       get_library_media_info,
       set_playback_progress,
       set_fullscreen,
@@ -801,6 +1039,12 @@ pub fn run() {
       save_subtitle_file,
       get_app_settings,
       set_app_settings,
+      list_addons,
+      read_addon,
+      install_addon,
+      remove_addon,
+      set_addon_enabled,
+      addon_fetch,
       catalog_list_page,
       catalog_list,
       catalog_search,

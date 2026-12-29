@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
@@ -27,7 +28,127 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/{token}/transcode/torrent/{hash}/{index}", get(handle_transcode))
     .route("/{token}/local/{id}", get(handle_local))
     .route("/{token}/poster/{id}", get(handle_poster))
+    .route("/{token}/thumb/{id}", get(handle_thumb))
+    .route("/{token}/addon/{id}/bootstrap.html", get(handle_addon_bootstrap))
+    .route("/{token}/addon/{id}/main.js", get(handle_addon_script))
     .with_state(state)
+    .layer(middleware::from_fn(allow_media_cors))
+}
+
+async fn allow_media_cors(request: Request, next: Next) -> Response {
+  let mut response = next.run(request).await;
+  let headers = response.headers_mut();
+  headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+  headers.insert(
+    header::ACCESS_CONTROL_ALLOW_METHODS,
+    HeaderValue::from_static("GET, HEAD, OPTIONS"),
+  );
+  headers.insert(
+    header::ACCESS_CONTROL_ALLOW_HEADERS,
+    HeaderValue::from_static("Range"),
+  );
+  response
+}
+
+const ADDON_BOOTSTRAP_HTML: &str = r#"<!doctype html>
+<html><head><meta charset="utf-8"></head><body>
+<script>
+(() => {
+  const pendingFetches = new Map()
+  let nextFetchId = 1
+  let transformHandler = null
+  function post (message) { parent.postMessage(message, '*') }
+  window.streamiAddon = {
+    onTransform (handler) { transformHandler = handler },
+    fetch (url, options) {
+      options = options || {}
+      return new Promise((resolve, reject) => {
+        const requestId = nextFetchId++
+        pendingFetches.set(requestId, { resolve, reject })
+        post({
+          type: 'fetch',
+          requestId,
+          url: String(url),
+          options: {
+            method: options.method || 'GET',
+            headers: options.headers || {},
+            body: options.body == null ? null : String(options.body)
+          }
+        })
+      })
+    }
+  }
+  window.addEventListener('message', async (event) => {
+    const msg = event.data
+    if (!msg || typeof msg !== 'object') return
+    if (msg.type === 'transform') {
+      try {
+        if (typeof transformHandler !== 'function') throw new Error('Addon has no subtitle transform handler.')
+        const cues = await transformHandler(msg.cues, msg.context || {})
+        post({ type: 'result', requestId: msg.requestId, cues })
+      } catch (error) {
+        post({ type: 'error', requestId: msg.requestId, message: String(error && error.message || error) })
+      }
+      return
+    }
+    if (msg.type === 'fetch-result') {
+      const pending = pendingFetches.get(msg.requestId)
+      if (!pending) return
+      pendingFetches.delete(msg.requestId)
+      if (msg.ok) {
+        pending.resolve({
+          ok: msg.status >= 200 && msg.status < 300,
+          status: msg.status,
+          text: async () => msg.body,
+          json: async () => JSON.parse(msg.body)
+        })
+      } else {
+        pending.reject(new Error(msg.error || 'Addon request failed.'))
+      }
+    }
+  })
+  const script = document.createElement('script')
+  script.src = './main.js'
+  script.onload = () => post({ type: 'ready' })
+  script.onerror = () => post({ type: 'init-error', message: 'Could not load addon code.' })
+  document.head.appendChild(script)
+})()
+</script>
+</body></html>"#;
+
+async fn handle_addon_bootstrap(
+  State(state): State<Arc<AppState>>,
+  Path((token, id)): Path<(String, String)>,
+) -> Response {
+  if token != state.token {
+    return plain(StatusCode::NOT_FOUND, "Not found");
+  }
+  if crate::addons::read(&state, &id).is_err() {
+    return plain(StatusCode::NOT_FOUND, "Addon not found.");
+  }
+  Response::builder()
+    .status(StatusCode::OK)
+    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+    .body(Body::from(ADDON_BOOTSTRAP_HTML))
+    .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "Could not load addon."))
+}
+
+async fn handle_addon_script(
+  State(state): State<Arc<AppState>>,
+  Path((token, id)): Path<(String, String)>,
+) -> Response {
+  if token != state.token {
+    return plain(StatusCode::NOT_FOUND, "Not found");
+  }
+  let package = match crate::addons::read(&state, &id) {
+    Ok(package) => package,
+    Err(_) => return plain(StatusCode::NOT_FOUND, "Addon not found."),
+  };
+  Response::builder()
+    .status(StatusCode::OK)
+    .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
+    .body(Body::from(package.code))
+    .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "Could not load addon."))
 }
 
 async fn handle_torrent(
@@ -143,6 +264,11 @@ async fn handle_local(
       } else {
         None
       };
+      let hardware = if video_transcode {
+        state.hardware_encoder(&ffmpeg_path).await
+      } else {
+        None
+      };
       return serve_local_transcode(
         &state,
         &ffmpeg_path,
@@ -151,6 +277,7 @@ async fn handle_local(
         start,
         audio_index,
         cache,
+        hardware,
       )
       .await;
     }
@@ -186,6 +313,126 @@ async fn handle_poster(
     .first_or_octet_stream()
     .to_string();
   serve_file(&poster_path, metadata.len(), &content_type, &method, &headers).await
+}
+
+async fn handle_thumb(
+  State(state): State<Arc<AppState>>,
+  Path((token, id)): Path<(String, String)>,
+  method: Method,
+  headers: HeaderMap,
+) -> Response {
+  if token != state.token {
+    return plain(StatusCode::NOT_FOUND, "Not found");
+  }
+  let Some(entry) = state.library_entry(&id) else {
+    return plain(StatusCode::NOT_FOUND, "Not found.");
+  };
+  if entry.media_type != "video" {
+    return plain(StatusCode::NOT_FOUND, "Not found.");
+  }
+  let Some(input) = state.library_entry_path(&entry) else {
+    return plain(StatusCode::NOT_FOUND, "Not found.");
+  };
+  let metadata = match tokio::fs::metadata(&input).await {
+    Ok(metadata) if metadata.is_file() => metadata,
+    _ => return plain(StatusCode::NOT_FOUND, "Not found."),
+  };
+  let mtime_ms = metadata
+    .modified()
+    .ok()
+    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+    .map(|duration| duration.as_millis())
+    .unwrap_or(0);
+  let safe_id: String = entry
+    .id
+    .chars()
+    .map(|character| {
+      if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+        character
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  let directory = state.download_dir.join(".streami").join("thumbnails");
+  let file_name = format!("{safe_id}-{}-{mtime_ms}.jpg", metadata.len());
+  let target = directory.join(&file_name);
+  if !target.is_file() {
+    let Some(ffmpeg) = state.ffmpeg.clone() else {
+      return plain(StatusCode::NOT_FOUND, "Not found.");
+    };
+    if tokio::fs::create_dir_all(&directory).await.is_err() {
+      return plain(StatusCode::NOT_FOUND, "Not found.");
+    }
+    let stamp = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map(|duration| duration.as_nanos())
+      .unwrap_or(0);
+    let temp = directory.join(format!("{file_name}.{}.{stamp}.tmp", std::process::id()));
+    let input_text = input.to_string_lossy().to_string();
+    let temp_text = temp.to_string_lossy().to_string();
+    let mut generated = false;
+    for seek in ["5", "0"] {
+      let mut command = Command::new(&ffmpeg);
+      command
+        .args([
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-ss",
+          seek,
+          "-i",
+          &input_text,
+          "-frames:v",
+          "1",
+          "-vf",
+          "scale=480:-2",
+          "-q:v",
+          "4",
+          "-f",
+          "image2",
+          &temp_text,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+      let result = tokio::time::timeout(Duration::from_secs(15), command.output()).await;
+      if let Ok(Ok(output)) = result {
+        let has_image = tokio::fs::metadata(&temp)
+          .await
+          .map(|metadata| metadata.is_file() && metadata.len() > 0)
+          .unwrap_or(false);
+        if output.status.success() && has_image {
+          generated = true;
+          break;
+        }
+      }
+      let _ = tokio::fs::remove_file(&temp).await;
+    }
+    if !generated {
+      return plain(StatusCode::NOT_FOUND, "Not found.");
+    }
+    if tokio::fs::rename(&temp, &target).await.is_err() {
+      let _ = tokio::fs::remove_file(&temp).await;
+      if !target.is_file() {
+        return plain(StatusCode::NOT_FOUND, "Not found.");
+      }
+    }
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+      let prefix = format!("{safe_id}-");
+      for item in entries.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if name != file_name && name.starts_with(&prefix) && name.ends_with(".jpg") {
+          let _ = std::fs::remove_file(item.path());
+        }
+      }
+    }
+  }
+  let metadata = match tokio::fs::metadata(&target).await {
+    Ok(metadata) if metadata.is_file() => metadata,
+    _ => return plain(StatusCode::NOT_FOUND, "Not found."),
+  };
+  serve_file(&target, metadata.len(), "image/jpeg", &method, &headers).await
 }
 
 async fn serve_file(
@@ -376,7 +623,12 @@ async fn handle_transcode(
   let audio_index = parse_audio_index(query.get("audio").map(String::as_str));
   let video = query.get("video").map(|value| value == "1").unwrap_or(false);
   let input = format!("{}/torrent/{}/{}", state.media_base, hash, index);
-  serve_transcode(&ffmpeg_path, &input, video, start, audio_index).await
+  let hardware = if video {
+    state.hardware_encoder(&ffmpeg_path).await
+  } else {
+    None
+  };
+  serve_transcode(&ffmpeg_path, &input, video, start, audio_index, hardware).await
 }
 
 async fn serve_transcode(
@@ -385,8 +637,9 @@ async fn serve_transcode(
   video: bool,
   start: f64,
   audio_index: usize,
+  hardware: Option<ffmpeg::HardwareEncoder>,
 ) -> Response {
-  serve_transcode_with_cache(ffmpeg_path, input, video, start, audio_index, None).await
+  serve_transcode_with_cache(ffmpeg_path, input, video, start, audio_index, None, hardware).await
 }
 
 async fn serve_local_transcode(
@@ -397,6 +650,7 @@ async fn serve_local_transcode(
   start: f64,
   audio_index: usize,
   cache_target: Option<PathBuf>,
+  hardware: Option<ffmpeg::HardwareEncoder>,
 ) -> Response {
   serve_transcode_with_cache(
     ffmpeg_path,
@@ -405,6 +659,7 @@ async fn serve_local_transcode(
     start,
     audio_index,
     cache_target.map(|target| (state.clone(), target)),
+    hardware,
   )
   .await
 }
@@ -504,16 +759,23 @@ async fn commit_transcode_cache(cache: Option<TranscodeCache>) {
   lock(&state.transcode_jobs).remove(&target);
 }
 
-async fn serve_transcode_with_cache(
+struct TranscodeStart {
+  child: tokio::process::Child,
+  stdout: tokio::process::ChildStdout,
+  stderr_task: Option<tokio::task::JoinHandle<()>>,
+  first: Vec<u8>,
+  count: usize,
+}
+
+async fn start_transcode(
   ffmpeg_path: &std::path::Path,
   input: &str,
   video: bool,
   start: f64,
   audio_index: usize,
-  cache_spec: Option<(Arc<AppState>, PathBuf)>,
-) -> Response {
-  let args = ffmpeg::transcode_args(input, video, start, audio_index);
-
+  hardware: Option<&ffmpeg::HardwareEncoder>,
+) -> Result<TranscodeStart, String> {
+  let args = ffmpeg::transcode_args(input, video, start, audio_index, hardware);
   let mut command = Command::new(ffmpeg_path);
   command
     .args(&args)
@@ -521,12 +783,11 @@ async fn serve_transcode_with_cache(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
-  let mut child = match command.spawn() {
-    Ok(child) => child,
-    Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "Audio conversion failed."),
-  };
+  let mut child = command
+    .spawn()
+    .map_err(|_| "Audio conversion failed.".to_string())?;
   let Some(mut stdout) = child.stdout.take() else {
-    return plain(StatusCode::INTERNAL_SERVER_ERROR, "Audio conversion failed.");
+    return Err("Audio conversion failed.".to_string());
   };
   let stderr_buffer = Arc::new(std::sync::Mutex::new(String::new()));
   let stderr_task = child.stderr.take().map(|mut stderr| {
@@ -548,11 +809,10 @@ async fn serve_transcode_with_cache(
       }
     })
   });
-
   let mut first = vec![0u8; 64 * 1024];
   let first_read = tokio::time::timeout(Duration::from_secs(30), stdout.read(&mut first)).await;
   let count = match first_read {
-    Ok(Ok(count)) => count,
+    Ok(Ok(count)) if count > 0 => count,
     _ => {
       let _ = child.kill().await;
       if let Some(task) = stderr_task {
@@ -562,34 +822,58 @@ async fn serve_transcode_with_cache(
         .lock()
         .map(|value| value.clone())
         .unwrap_or_default();
-      return plain(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        if message.is_empty() {
-          "Audio conversion failed."
-        } else {
-          message.as_str()
-        },
-      );
+      return Err(if message.is_empty() {
+        "Audio conversion failed.".to_string()
+      } else {
+        message
+      });
     }
   };
-  if count == 0 {
-    let _ = child.kill().await;
-    if let Some(task) = stderr_task {
-      let _ = task.await;
+  Ok(TranscodeStart {
+    child,
+    stdout,
+    stderr_task,
+    first,
+    count,
+  })
+}
+
+async fn serve_transcode_with_cache(
+  ffmpeg_path: &std::path::Path,
+  input: &str,
+  video: bool,
+  start: f64,
+  audio_index: usize,
+  cache_spec: Option<(Arc<AppState>, PathBuf)>,
+  hardware: Option<ffmpeg::HardwareEncoder>,
+) -> Response {
+  let started = match start_transcode(
+    ffmpeg_path,
+    input,
+    video,
+    start,
+    audio_index,
+    hardware.as_ref(),
+  )
+  .await
+  {
+    Ok(started) => started,
+    Err(error) if hardware.is_some() => {
+      eprintln!("[streami] hardware transcode failed, falling back to software: {error}");
+      match start_transcode(ffmpeg_path, input, video, start, audio_index, None).await {
+        Ok(started) => started,
+        Err(error) => return plain(StatusCode::INTERNAL_SERVER_ERROR, error.as_str()),
+      }
     }
-    let message = stderr_buffer
-      .lock()
-      .map(|value| value.clone())
-      .unwrap_or_default();
-    return plain(
-      StatusCode::INTERNAL_SERVER_ERROR,
-      if message.is_empty() {
-        "Audio conversion failed."
-      } else {
-        message.as_str()
-      },
-    );
-  }
+    Err(error) => return plain(StatusCode::INTERNAL_SERVER_ERROR, error.as_str()),
+  };
+  let TranscodeStart {
+    mut child,
+    mut stdout,
+    stderr_task,
+    first,
+    count,
+  } = started;
 
   let cache = match cache_spec {
     Some((state, target)) => prepare_transcode_cache(&state, target, &first[..count]).await,

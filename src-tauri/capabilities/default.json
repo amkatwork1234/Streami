@@ -3,5 +3,11 @@
   "identifier": "default",
   "description": "Default capability for the main Streami window",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:default", "streami-player:default"]
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
+    "dialog:default",
+    "streami-player:default"
+  ]
 }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
@@ -7,6 +8,7 @@ use anyhow::{anyhow, bail};
 use regex::Regex;
 use chrono::{Duration as ChronoDuration, Utc};
 use librqbit::api::TorrentIdOrHash;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
   AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode, ListenerOptions,
   Magnet, ManagedTorrent, Session, SessionOptions,
@@ -24,6 +26,13 @@ pub use crate::library::{Entity, Playback};
 
 const MAX_SNAPSHOT_FILES: usize = 500;
 const QUEUE_READY_GRACE_SECONDS: i64 = 15;
+
+fn download_limit_bps(kbps: u32) -> Option<NonZeroU32> {
+  if kbps == 0 {
+    return None;
+  }
+  NonZeroU32::new(kbps.clamp(64, 1_000_000).saturating_mul(1024))
+}
 
 const DEFAULT_TRACKERS: &[&str] = &[
   "udp://tracker.opentrackr.org:1337/announce",
@@ -83,10 +92,12 @@ pub struct AppState {
   pub state: Mutex<PersistedState>,
   pub settings: Mutex<AppSettings>,
   pub save_lock: Mutex<()>,
+  pub probe_save_lock: Mutex<()>,
   pub online_subtitles: Mutex<HashMap<String, Vec<crate::subtitles::OnlineSubtitle>>>,
   pub subtitle_cache: Mutex<HashMap<String, String>>,
   pub sidecar_subtitles: Mutex<HashMap<String, Vec<PathBuf>>>,
   pub transcode_jobs: Mutex<HashSet<PathBuf>>,
+  pub hardware_encoder_cache: OnceCell<Option<ffmpeg::HardwareEncoder>>,
   pub download_lock: AsyncMutex<()>,
   pub finalizing: Mutex<HashSet<String>>,
   pub token: String,
@@ -144,6 +155,111 @@ fn files_meta_for(handle: &Arc<ManagedTorrent>, download_dir: &Path, indices: &[
     .collect()
 }
 
+fn push_scored_candidate(
+  scored: &mut Vec<(i32, Value)>,
+  seen: &mut HashMap<String, usize>,
+  candidate: &Value,
+  score: i32,
+  source: &str,
+) {
+  let id = candidate.get("id").and_then(Value::as_str).unwrap_or("");
+  let kind = candidate.get("type").and_then(Value::as_str).unwrap_or("");
+  if id.is_empty() || kind.is_empty() {
+    return;
+  }
+  let key = format!("{kind}:{id}");
+  let poster = candidate
+    .get("poster")
+    .and_then(Value::as_str)
+    .filter(|value| library::is_allowed_poster_url(value));
+  let normalized = json!({
+    "id": id,
+    "type": kind,
+    "name": candidate.get("name").and_then(Value::as_str).unwrap_or("Untitled"),
+    "year": candidate.get("year").and_then(Value::as_str).unwrap_or(""),
+    "poster": poster,
+    "rating": candidate.get("rating").cloned().unwrap_or(Value::Null),
+    "score": score,
+    "source": source,
+  });
+  if let Some(&index) = seen.get(&key) {
+    if score > scored[index].0 {
+      scored[index] = (score, normalized);
+    }
+  } else {
+    seen.insert(key, scored.len());
+    scored.push((score, normalized));
+  }
+}
+
+fn add_cinemeta_candidates(
+  scored: &mut Vec<(i32, Value)>,
+  seen: &mut HashMap<String, usize>,
+  candidates: &[Value],
+  parsed: &library::ParsedMediaName,
+) {
+  for candidate in candidates {
+    let name = candidate.get("name").and_then(Value::as_str).unwrap_or("");
+    let year = candidate.get("year").and_then(Value::as_str).unwrap_or("");
+    let kind = candidate.get("type").and_then(Value::as_str).unwrap_or("");
+    let score = library::score_media_candidate(parsed, name, year, kind);
+    push_scored_candidate(scored, seen, candidate, score, "cinemeta");
+  }
+}
+
+fn parsed_media_with_probe(
+  parsed: library::ParsedMediaName,
+  probe: &Probe,
+) -> library::ParsedMediaName {
+  let tag_title = probe
+    .show
+    .as_deref()
+    .filter(|value| !value.trim().is_empty())
+    .or_else(|| {
+      probe
+        .media_title
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    });
+  let Some(tag_title) = tag_title else {
+    return library::ParsedMediaName {
+      title: parsed.title,
+      year: probe.year.or(parsed.year),
+      season: probe.season.or(parsed.season),
+      episode: probe.episode.or(parsed.episode),
+    };
+  };
+  let tag_parsed = library::parse_media_name(&format!("{tag_title}.mp4"));
+  let media_parsed = probe
+    .media_title
+    .as_deref()
+    .filter(|value| !value.trim().is_empty())
+    .map(|value| library::parse_media_name(&format!("{value}.mp4")));
+  let title = if tag_parsed.title.trim().is_empty() {
+    tag_title.trim().to_string()
+  } else {
+    tag_parsed.title
+  };
+  library::ParsedMediaName {
+    title,
+    year: probe
+      .year
+      .or(tag_parsed.year)
+      .or_else(|| media_parsed.as_ref().and_then(|value| value.year))
+      .or(parsed.year),
+    season: probe
+      .season
+      .or(tag_parsed.season)
+      .or_else(|| media_parsed.as_ref().and_then(|value| value.season))
+      .or(parsed.season),
+    episode: probe
+      .episode
+      .or(tag_parsed.episode)
+      .or_else(|| media_parsed.as_ref().and_then(|value| value.episode))
+      .or(parsed.episode),
+  }
+}
+
 impl AppState {
   pub fn new(
     app_handle: Option<AppHandle>,
@@ -171,18 +287,24 @@ impl AppState {
     let _ = persisted.save(&data_dir);
     let progress = persisted.stream_progress.clone();
     let settings = AppSettings::load(&data_dir);
+    let probes = std::fs::read_to_string(data_dir.join("probe-cache.json"))
+      .ok()
+      .and_then(|raw| serde_json::from_str::<HashMap<String, Probe>>(&raw).ok())
+      .unwrap_or_default();
     Self {
       session: OnceCell::new(),
       torrents: Mutex::new(HashMap::new()),
-      probes: AsyncMutex::new(HashMap::new()),
+      probes: AsyncMutex::new(probes),
       progress: Mutex::new(progress),
       state: Mutex::new(persisted),
       settings: Mutex::new(settings),
       save_lock: Mutex::new(()),
+      probe_save_lock: Mutex::new(()),
       online_subtitles: Mutex::new(HashMap::new()),
       subtitle_cache: Mutex::new(HashMap::new()),
       sidecar_subtitles: Mutex::new(HashMap::new()),
       transcode_jobs: Mutex::new(HashSet::new()),
+      hardware_encoder_cache: OnceCell::new(),
       download_lock: AsyncMutex::new(()),
       finalizing: Mutex::new(HashSet::new()),
       token,
@@ -204,6 +326,20 @@ impl AppState {
     }
   }
 
+  fn save_probe_cache(&self, probes: &HashMap<String, Probe>) {
+    let _guard = lock(&self.probe_save_lock);
+    let path = self.data_dir.join("probe-cache.json");
+    let temp = self
+      .data_dir
+      .join(format!("probe-cache.json.{}.tmp", std::process::id()));
+    let Ok(text) = serde_json::to_string(probes) else {
+      return;
+    };
+    if std::fs::write(&temp, text).is_ok() {
+      let _ = std::fs::rename(&temp, &path);
+    }
+  }
+
   pub fn emit_notice(&self, kind: &str, message: &str) {
     if let Some(handle) = &self.app_handle {
       let _ = handle.emit("notice", json!({ "kind": kind, "message": message }));
@@ -212,11 +348,35 @@ impl AppState {
 
   pub fn settings_json(&self) -> Value {
     serde_json::to_value(lock(&self.settings).clone())
-      .unwrap_or_else(|_| json!({ "closeToTray": false, "maxActiveDownloads": 2 }))
+      .unwrap_or_else(|_| {
+        json!({
+          "closeToTray": false,
+          "maxActiveDownloads": 2,
+          "downloadLimitKbps": 0,
+          "autoMatchLocal": true,
+          "hardwareTranscode": true
+        })
+      })
+  }
+
+  pub async fn hardware_encoder(&self, ffmpeg: &Path) -> Option<ffmpeg::HardwareEncoder> {
+    if !lock(&self.settings).hardware_transcode {
+      return None;
+    }
+    let ffmpeg = ffmpeg.to_path_buf();
+    self
+      .hardware_encoder_cache
+      .get_or_init(|| async move { ffmpeg::detect_hardware_encoder(&ffmpeg).await })
+      .await
+      .clone()
   }
 
   pub fn close_to_tray_enabled(&self) -> bool {
     lock(&self.settings).close_to_tray
+  }
+
+  pub fn auto_match_local_enabled(&self) -> bool {
+    lock(&self.settings).auto_match_local
   }
 
   pub fn window_bounds(&self) -> Option<Value> {
@@ -233,8 +393,24 @@ impl AppState {
         if let Some(value) = object.get("maxActiveDownloads").and_then(|value| value.as_u64()) {
           settings.max_active_downloads = (value as u32).clamp(1, 10);
         }
+        if let Some(value) = object.get("downloadLimitKbps").and_then(|value| value.as_u64()) {
+          let kbps = value as u32;
+          settings.download_limit_kbps = if kbps == 0 { 0 } else { kbps.clamp(64, 1_000_000) };
+        }
+        if let Some(value) = object.get("autoMatchLocal").and_then(|value| value.as_bool()) {
+          settings.auto_match_local = value;
+        }
+        if let Some(value) = object.get("hardwareTranscode").and_then(|value| value.as_bool()) {
+          settings.hardware_transcode = value;
+        }
         if let Some(value) = object.get("windowBounds") {
           settings.window_bounds = if value.is_null() { None } else { Some(value.clone()) };
+        }
+        if let Some(value) = object.get("addonSettings").and_then(|value| value.as_object()) {
+          settings.addon_settings = value
+            .iter()
+            .map(|(id, settings)| (id.clone(), settings.clone()))
+            .collect();
         }
       }
       settings.clone()
@@ -245,7 +421,14 @@ impl AppState {
         eprintln!("[streami] could not save settings: {error}");
       }
     }
+    self.apply_download_limit(updated.download_limit_kbps);
     serde_json::to_value(updated).unwrap_or_else(|_| json!({}))
+  }
+
+  fn apply_download_limit(&self, kbps: u32) {
+    if let Some(session) = self.session.get() {
+      session.ratelimits.set_download_bps(download_limit_bps(kbps));
+    }
   }
 
   pub fn toggle_saved_title(&self, item: &Value, list: &str) -> anyhow::Result<Value> {
@@ -393,7 +576,17 @@ impl AppState {
     if clear_probe {
       self.probes.lock().await.clear();
       lock(&self.online_subtitles).clear();
+      let _guard = lock(&self.probe_save_lock);
       let _ = std::fs::remove_file(self.data_dir.join("probe-cache.json"));
+    }
+    if target == "all" {
+      if let Ok(entries) = std::fs::read_dir(self.download_dir.join(".streami").join("thumbnails")) {
+        for item in entries.flatten() {
+          if item.path().is_file() {
+            let _ = std::fs::remove_file(item.path());
+          }
+        }
+      }
     }
     if clear_stream {
       let keep = options
@@ -434,6 +627,7 @@ impl AppState {
 
   pub async fn session(&self) -> anyhow::Result<Arc<Session>> {
     let download_dir = self.download_dir.clone();
+    let download_limit = download_limit_bps(lock(&self.settings).download_limit_kbps);
     let session = self
       .session
       .get_or_try_init(|| async move {
@@ -444,6 +638,10 @@ impl AppState {
           }
         }
         let options = SessionOptions {
+          ratelimits: LimitsConfig {
+            download_bps: download_limit,
+            upload_bps: None,
+          },
           dht: Some(DhtSessionConfig {
             persistence: None,
             ..Default::default()
@@ -458,6 +656,10 @@ impl AppState {
         Session::new_with_opts(download_dir, options).await
       })
       .await?;
+    let current_limit = download_limit_bps(lock(&self.settings).download_limit_kbps);
+    if current_limit != download_limit {
+      session.ratelimits.set_download_bps(current_limit);
+    }
     Ok(session.clone())
   }
 
@@ -714,6 +916,10 @@ impl AppState {
       "videoTranscode": video_transcode,
       "videoCodec": probe.as_ref().and_then(|value| value.video_codec.clone()),
       "audioCodec": probe.as_ref().and_then(|value| value.audio_codec.clone()),
+      "videoWidth": probe.as_ref().and_then(|value| value.video_width),
+      "videoHeight": probe.as_ref().and_then(|value| value.video_height),
+      "videoBitrate": probe.as_ref().and_then(|value| value.video_bitrate),
+      "audioBitrate": probe.as_ref().and_then(|value| value.audio_bitrate),
       "audioIndex": audio_index,
       "audios": audios,
       "duration": probe.as_ref().and_then(|value| value.duration),
@@ -728,7 +934,12 @@ impl AppState {
     let ffmpeg = self.ffmpeg.clone()?;
     let probe = ffmpeg::probe(&ffmpeg, input, timeout).await;
     if let Some(value) = &probe {
-      self.probes.lock().await.insert(cache_key.to_string(), value.clone());
+      let snapshot = {
+        let mut probes = self.probes.lock().await;
+        probes.insert(cache_key.to_string(), value.clone());
+        probes.clone()
+      };
+      self.save_probe_cache(&snapshot);
     }
     probe
   }
@@ -1269,6 +1480,65 @@ impl AppState {
     Ok(json!({ "status": status }))
   }
 
+  pub async fn pause_all_downloads(&self) -> anyhow::Result<Value> {
+    let _guard = self.download_lock.lock().await;
+    let finalizing = lock(&self.finalizing).clone();
+    let hashes: Vec<String> = {
+      let mut state = lock(&self.state);
+      let mut hashes = Vec::new();
+      for download in state.downloads.iter_mut() {
+        if download.status == "paused" || download.status == "error" {
+          continue;
+        }
+        if finalizing.contains(&download.info_hash) {
+          continue;
+        }
+        download.status = "paused".to_string();
+        hashes.push(download.info_hash.clone());
+      }
+      hashes
+    };
+    if hashes.is_empty() {
+      return Ok(json!({ "paused": 0 }));
+    }
+    self.save_state();
+    for hash in &hashes {
+      if let Ok(entry) = self.get_entry(hash) {
+        let _ = self.select_files(&entry.handle, &[]).await;
+      }
+    }
+    self.emit_snapshot();
+    self.pump_downloads_locked().await;
+    Ok(json!({ "paused": hashes.len() }))
+  }
+
+  pub async fn resume_all_downloads(&self) -> anyhow::Result<Value> {
+    let _guard = self.download_lock.lock().await;
+    let finalizing = lock(&self.finalizing).clone();
+    let now = Utc::now().to_rfc3339();
+    let resumed = {
+      let mut state = lock(&self.state);
+      let mut resumed = 0usize;
+      for download in state.downloads.iter_mut() {
+        if download.status != "paused" || finalizing.contains(&download.info_hash) {
+          continue;
+        }
+        download.status = "queued".to_string();
+        download.queued_at = now.clone();
+        download.error = None;
+        resumed += 1;
+      }
+      resumed
+    };
+    if resumed == 0 {
+      return Ok(json!({ "resumed": 0 }));
+    }
+    self.save_state();
+    self.emit_snapshot();
+    self.pump_downloads_locked().await;
+    Ok(json!({ "resumed": resumed }))
+  }
+
   pub async fn retry_download(&self, info_hash: &str) -> anyhow::Result<Value> {
     let _guard = self.download_lock.lock().await;
     {
@@ -1757,6 +2027,13 @@ impl AppState {
     Ok(json!({
       "duration": duration,
       "transcode": transcode,
+      "videoTranscode": ffmpeg::needs_video_transcode(probe.as_ref(), &entry.file_name),
+      "videoCodec": probe.as_ref().and_then(|value| value.video_codec.clone()),
+      "audioCodec": probe.as_ref().and_then(|value| value.audio_codec.clone()),
+      "videoWidth": probe.as_ref().and_then(|value| value.video_width),
+      "videoHeight": probe.as_ref().and_then(|value| value.video_height),
+      "videoBitrate": probe.as_ref().and_then(|value| value.video_bitrate),
+      "audioBitrate": probe.as_ref().and_then(|value| value.audio_bitrate),
       "audioIndex": audio_index,
       "audios": audios,
       "progress": progress,
@@ -1852,6 +2129,104 @@ impl AppState {
     Ok(result)
   }
 
+  pub fn add_local_folder(&self, raw_path: &str) -> anyhow::Result<Value> {
+    let raw = raw_path.trim();
+    if raw.is_empty() || !Path::new(raw).is_absolute() {
+      bail!("Choose a folder from this computer.");
+    }
+    let root = std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
+    let metadata = std::fs::metadata(&root).map_err(|_| anyhow!("That folder could not be found."))?;
+    if !metadata.is_dir() {
+      bail!("That is not a folder.");
+    }
+    let files = library::collect_video_files(&root);
+    let total = files.len();
+    let mut added: Vec<Value> = Vec::new();
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    {
+      let mut state = lock(&self.state);
+      let mut existing_ids: HashSet<String> = state.library.iter().map(|entry| entry.id.clone()).collect();
+      let mut existing_paths: HashSet<String> = state
+        .library
+        .iter()
+        .filter(|entry| entry.source.as_deref() == Some("local"))
+        .filter_map(|entry| entry.local_path.clone())
+        .collect();
+      for path in files {
+        let absolute = std::fs::canonicalize(&path).unwrap_or(path);
+        let Some(file_name) = absolute
+          .file_name()
+          .and_then(|value| value.to_str())
+          .map(|value| value.to_string())
+        else {
+          failed += 1;
+          continue;
+        };
+        if !ffmpeg::is_video_file(&file_name) {
+          failed += 1;
+          continue;
+        }
+        let Ok(metadata) = std::fs::metadata(&absolute) else {
+          failed += 1;
+          continue;
+        };
+        if !metadata.is_file() {
+          failed += 1;
+          continue;
+        }
+        let local_path = absolute.to_string_lossy().to_string();
+        let hash = library::sha1_hex(local_path.as_bytes());
+        let short_hash = &hash[..16];
+        let id = format!("local:{short_hash}");
+        let info_hash = format!("local{short_hash}");
+        if existing_ids.contains(&id) || existing_paths.contains(&local_path) {
+          skipped += 1;
+          continue;
+        }
+        let entry = LibraryEntry {
+          id: id.clone(),
+          info_hash,
+          file_index: 0,
+          title: ffmpeg::display_title(&file_name),
+          file_name,
+          relative_path: String::new(),
+          size: metadata.len(),
+          media_type: "video".to_string(),
+          added_at: Utc::now().to_rfc3339(),
+          entity_id: None,
+          entity_type: None,
+          entity_title: None,
+          poster_url: None,
+          poster_path: None,
+          season: None,
+          episode: None,
+          progress: None,
+          duration: None,
+          last_played_at: None,
+          source: Some("local".to_string()),
+          local_path: Some(local_path.clone()),
+        };
+        existing_ids.insert(id);
+        existing_paths.insert(local_path);
+        added.push(json!({ "id": entry.id, "title": entry.title }));
+        state.library.push(entry);
+      }
+    }
+    if !added.is_empty() {
+      self.save_state();
+      self.emit_snapshot();
+    }
+    Ok(json!({
+      "folder": root.to_string_lossy(),
+      "total": total,
+      "addedCount": added.len(),
+      "skippedCount": skipped,
+      "failedCount": failed,
+      "added": added,
+    }))
+  }
+
   pub async fn delete_library_item(&self, id: &str) -> anyhow::Result<Value> {
     let entry = self
       .library_entry(id)
@@ -1897,6 +2272,26 @@ impl AppState {
         );
       }
     }
+    let safe_id: String = entry
+      .id
+      .chars()
+      .map(|character| {
+        if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+          character
+        } else {
+          '_'
+        }
+      })
+      .collect();
+    if let Ok(entries) = std::fs::read_dir(self.download_dir.join(".streami").join("thumbnails")) {
+      let prefix = format!("{safe_id}-");
+      for item in entries.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if name.starts_with(&prefix) {
+          let _ = std::fs::remove_file(item.path());
+        }
+      }
+    }
     lock(&self.progress).remove(&format!("{}:{}", entry.info_hash, entry.file_index));
     if let Ok(entries) = std::fs::read_dir(self.data_dir.join("transcodes")) {
       let hash: String = entry
@@ -1927,11 +2322,13 @@ impl AppState {
         paths.retain(|path| !path.to_string_lossy().starts_with(&old_prefix));
       }
     }
-    {
+    let probe_snapshot = {
       let mut probes = self.probes.lock().await;
       let prefix = format!("local:{}:", entry.id);
       probes.retain(|key, _| !key.starts_with(&prefix));
-    }
+      probes.clone()
+    };
+    self.save_probe_cache(&probe_snapshot);
     self.save_state();
     self.emit_snapshot();
     Ok(json!({
@@ -1953,6 +2350,412 @@ impl AppState {
     }
     library::open_in_folder(&path)?;
     Ok(true)
+  }
+
+  async fn cinemeta_candidates(&self, title: &str) -> Vec<Value> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let (movie, series) = tokio::join!(
+      crate::catalog::search("movie", title, ""),
+      crate::catalog::search("series", title, "")
+    );
+    for result in [movie, series] {
+      let Ok(Value::Array(items)) = result else {
+        continue;
+      };
+      for item in items {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() || kind.is_empty() {
+          continue;
+        }
+        if seen.insert(format!("{kind}:{id}")) {
+          candidates.push(item);
+        }
+      }
+    }
+    candidates
+  }
+
+  async fn parsed_media_for_entry(&self, entry: &LibraryEntry) -> library::ParsedMediaName {
+    let parsed = library::parse_media_name(&entry.file_name);
+    let Some(path) = self.library_entry_path(entry) else {
+      return parsed;
+    };
+    let Ok(metadata) = std::fs::metadata(&path) else {
+      return parsed;
+    };
+    if !metadata.is_file() {
+      return parsed;
+    }
+    let mtime_ms = metadata
+      .modified()
+      .ok()
+      .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+      .map(|duration| duration.as_millis())
+      .unwrap_or(0);
+    let probe_key = format!("local:{}:{}:{}", entry.id, metadata.len(), mtime_ms);
+    let input = path.to_string_lossy().to_string();
+    let Some(probe) = self
+      .probe_media(&input, &probe_key, Duration::from_secs(5))
+      .await
+    else {
+      return parsed;
+    };
+    parsed_media_with_probe(parsed, &probe)
+  }
+
+  async fn collect_metadata_candidates(
+    &self,
+    entry: &LibraryEntry,
+    include_anime: bool,
+  ) -> Vec<Value> {
+    let parsed = self.parsed_media_for_entry(entry).await;
+    if parsed.title.trim().is_empty() {
+      return Vec::new();
+    }
+    let mut scored: Vec<(i32, Value)> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let candidates = self.cinemeta_candidates(&parsed.title).await;
+    add_cinemeta_candidates(&mut scored, &mut seen, &candidates, &parsed);
+    if let Some(entity_title) = entry.entity_title.as_deref() {
+      if library::normalize_title(entity_title) != library::normalize_title(&parsed.title) {
+        let mut entity_parsed = parsed.clone();
+        entity_parsed.title = entity_title.to_string();
+        let candidates = self.cinemeta_candidates(entity_title).await;
+        add_cinemeta_candidates(&mut scored, &mut seen, &candidates, &entity_parsed);
+      }
+    }
+    if include_anime {
+      if let Some(anime) = crate::anime::match_anime(&parsed.title, parsed.year).await {
+        let anime_name = anime.get("name").and_then(Value::as_str).unwrap_or("");
+        let anime_year = anime.get("year").and_then(Value::as_str).unwrap_or("");
+        let anime_kind = anime.get("type").and_then(Value::as_str).unwrap_or("");
+        let base_score = library::score_media_candidate(&parsed, anime_name, anime_year, anime_kind);
+        push_scored_candidate(&mut scored, &mut seen, &anime, base_score.max(70), "anilist");
+        if !anime_name.is_empty()
+          && library::normalize_title(anime_name) != library::normalize_title(&parsed.title)
+        {
+          let mut anime_parsed = parsed.clone();
+          anime_parsed.title = anime_name.to_string();
+          let candidates = self.cinemeta_candidates(anime_name).await;
+          add_cinemeta_candidates(&mut scored, &mut seen, &candidates, &anime_parsed);
+        }
+      }
+    }
+    let has_positive = scored.iter().any(|(score, _)| *score > 0);
+    if has_positive {
+      scored.retain(|(score, _)| *score > 0);
+    }
+    scored.sort_by(|left, right| right.0.cmp(&left.0));
+    scored
+      .into_iter()
+      .take(8)
+      .map(|(_, mut candidate)| {
+        let current = entry.entity_id.as_deref() == candidate.get("id").and_then(Value::as_str)
+          && entry.entity_type.as_deref() == candidate.get("type").and_then(Value::as_str);
+        if let Some(object) = candidate.as_object_mut() {
+          object.insert("current".to_string(), json!(current));
+        }
+        candidate
+      })
+      .collect()
+  }
+
+  async fn apply_metadata_candidate(
+    &self,
+    entry_id: &str,
+    candidate: &Value,
+  ) -> anyhow::Result<Value> {
+    let entry = self
+      .library_entry(entry_id)
+      .ok_or_else(|| anyhow!("This item is no longer in your Library."))?;
+    let entity_id = candidate
+      .get("id")
+      .and_then(Value::as_str)
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    let valid_id = entity_id.len() <= 100
+      && (crate::catalog::is_imdb_id(&entity_id)
+        || entity_id
+          .strip_prefix("anilist:")
+          .map(|digits| {
+            !digits.is_empty() && digits.chars().all(|character| character.is_ascii_digit())
+          })
+          .unwrap_or(false));
+    if !valid_id {
+      bail!("That metadata match is not valid.");
+    }
+    let entity_type = candidate
+      .get("type")
+      .and_then(Value::as_str)
+      .unwrap_or("");
+    if !matches!(entity_type, "movie" | "series") {
+      bail!("That metadata match is not valid.");
+    }
+    let entity_type = entity_type.to_string();
+    let entity_title = candidate
+      .get("name")
+      .and_then(Value::as_str)
+      .unwrap_or("")
+      .trim()
+      .chars()
+      .take(200)
+      .collect::<String>();
+    if entity_title.is_empty() {
+      bail!("That metadata match is not valid.");
+    }
+    let poster = candidate
+      .get("poster")
+      .and_then(Value::as_str)
+      .filter(|value| library::is_allowed_poster_url(value))
+      .map(|value| value.to_string());
+    let entity = Entity {
+      id: entity_id.clone(),
+      kind: entity_type.clone(),
+      title: Some(entity_title.clone()),
+      poster: poster.clone(),
+    };
+    let poster_path = self.cache_entity_poster(&entity).await;
+    let parsed = self.parsed_media_for_entry(&entry).await;
+    let matched_title_key = library::normalize_title(&parsed.title);
+    let has_episode = parsed.season.is_some() || parsed.episode.is_some();
+    let previous_entity_id = entry.entity_id.clone();
+
+    let updated_entries = {
+      let mut state = lock(&self.state);
+      let mut updated = Vec::new();
+      for item in state.library.iter_mut() {
+        let is_target = item.id == entry.id;
+        let (season, episode) = if is_target {
+          (
+            parsed.season.or(item.season),
+            parsed.episode.or(item.episode),
+          )
+        } else {
+          if item.entity_id.is_some() && item.entity_id != previous_entity_id {
+            continue;
+          }
+          let sibling = library::parse_media_name(&item.file_name);
+          if library::normalize_title(&sibling.title) != matched_title_key {
+            continue;
+          }
+          let sibling_has_episode = sibling.season.is_some() || sibling.episode.is_some();
+          if sibling_has_episode != has_episode {
+            continue;
+          }
+          if let (Some(left), Some(right)) = (parsed.year, sibling.year) {
+            if left.abs_diff(right) > 1 {
+              continue;
+            }
+          }
+          (
+            sibling.season.or(item.season),
+            sibling.episode.or(item.episode),
+          )
+        };
+        let display_title = if entity_type == "series" {
+          match (season, episode) {
+            (Some(season), Some(episode)) => {
+              format!("{entity_title} S{season:02}E{episode:02}")
+            }
+            _ => entity_title.clone(),
+          }
+        } else {
+          entity_title.clone()
+        };
+        item.title = display_title;
+        item.entity_id = Some(entity_id.clone());
+        item.entity_type = Some(entity_type.clone());
+        item.entity_title = Some(entity_title.clone());
+        item.poster_url = poster.clone();
+        item.poster_path = poster_path.clone();
+        if entity_type == "series" {
+          if season.is_some() {
+            item.season = season;
+          }
+          if episode.is_some() {
+            item.episode = episode;
+          }
+        } else {
+          item.season = None;
+          item.episode = None;
+        }
+        updated.push(item.clone());
+      }
+      updated
+    };
+
+    if updated_entries.is_empty() {
+      bail!("This item is no longer in your Library.");
+    }
+    self.save_state();
+    self.emit_snapshot();
+    let target = updated_entries
+      .iter()
+      .find(|item| item.id == entry.id)
+      .cloned()
+      .unwrap_or_else(|| updated_entries[0].clone());
+    Ok(json!({
+      "id": target.id,
+      "title": target.title,
+      "entityId": target.entity_id,
+      "entityType": target.entity_type,
+      "entityTitle": target.entity_title,
+      "posterUrl": target.poster_url,
+      "season": target.season,
+      "episode": target.episode,
+      "matchedCount": updated_entries.len(),
+    }))
+  }
+
+  pub async fn match_library_metadata(&self, id: &str) -> anyhow::Result<Value> {
+    let entry = self
+      .library_entry(id)
+      .ok_or_else(|| anyhow!("This item is no longer in your Library."))?;
+    let parsed = self.parsed_media_for_entry(&entry).await;
+    if parsed.title.trim().is_empty() {
+      bail!("Could not read a title from this file name.");
+    }
+    let mut candidates = self.collect_metadata_candidates(&entry, false).await;
+    let mut best = candidates
+      .iter()
+      .find(|candidate| candidate.get("score").and_then(Value::as_i64).unwrap_or(0) >= 25)
+      .cloned();
+    if best.is_none() {
+      candidates = self.collect_metadata_candidates(&entry, true).await;
+      best = candidates
+        .iter()
+        .find(|candidate| candidate.get("score").and_then(Value::as_i64).unwrap_or(0) >= 25)
+        .cloned();
+    }
+    let candidate =
+      best.ok_or_else(|| anyhow!("No metadata match found for \"{}\".", parsed.title))?;
+    self.apply_metadata_candidate(&entry.id, &candidate).await
+  }
+
+  pub async fn library_metadata_candidates(&self, id: &str) -> anyhow::Result<Value> {
+    let entry = self
+      .library_entry(id)
+      .ok_or_else(|| anyhow!("This item is no longer in your Library."))?;
+    let candidates = self.collect_metadata_candidates(&entry, true).await;
+    Ok(json!({
+      "id": entry.id,
+      "title": entry.title,
+      "fileName": entry.file_name,
+      "entityId": entry.entity_id,
+      "entityType": entry.entity_type,
+      "entityTitle": entry.entity_title,
+      "candidates": candidates,
+    }))
+  }
+
+  pub async fn apply_library_metadata(
+    &self,
+    id: &str,
+    candidate: &Value,
+  ) -> anyhow::Result<Value> {
+    self.apply_metadata_candidate(id, candidate).await
+  }
+
+  pub fn clear_library_metadata(&self, id: &str) -> anyhow::Result<Value> {
+    let entry = self
+      .library_entry(id)
+      .ok_or_else(|| anyhow!("This item is no longer in your Library."))?;
+    let parsed = library::parse_media_name(&entry.file_name);
+    let matched_title_key = library::normalize_title(&parsed.title);
+    let has_episode = parsed.season.is_some() || parsed.episode.is_some();
+    let previous_entity_id = entry.entity_id.clone();
+    let mut poster_paths = Vec::new();
+    let mut cleared_count = 0usize;
+    {
+      let mut state = lock(&self.state);
+      for item in state.library.iter_mut() {
+        let is_target = item.id == entry.id;
+        if !is_target {
+          if previous_entity_id.is_none() || item.entity_id != previous_entity_id {
+            continue;
+          }
+          let sibling = library::parse_media_name(&item.file_name);
+          if library::normalize_title(&sibling.title) != matched_title_key {
+            continue;
+          }
+          let sibling_has_episode = sibling.season.is_some() || sibling.episode.is_some();
+          if sibling_has_episode != has_episode {
+            continue;
+          }
+        }
+        if let Some(poster_path) = item.poster_path.take() {
+          poster_paths.push(poster_path);
+        }
+        item.title = ffmpeg::display_title(&item.file_name);
+        item.entity_id = None;
+        item.entity_type = None;
+        item.entity_title = None;
+        item.poster_url = None;
+        cleared_count += 1;
+      }
+    }
+    for poster_path in poster_paths {
+      let still_used = lock(&self.state)
+        .library
+        .iter()
+        .any(|item| item.poster_path.as_ref() == Some(&poster_path));
+      if !still_used {
+        if let Some(absolute) = library::abs_for_relative(&self.download_dir, &poster_path) {
+          let _ = std::fs::remove_file(absolute);
+        }
+      }
+    }
+    self.save_state();
+    self.emit_snapshot();
+    let updated = self
+      .library_entry(&entry.id)
+      .ok_or_else(|| anyhow!("This item is no longer in your Library."))?;
+    Ok(json!({
+      "id": updated.id,
+      "title": updated.title,
+      "clearedCount": cleared_count,
+    }))
+  }
+
+  pub async fn match_unmatched_library_metadata(&self) -> anyhow::Result<Value> {
+    let ids: Vec<String> = {
+      let state = lock(&self.state);
+      state
+        .library
+        .iter()
+        .filter(|entry| entry.entity_id.is_none())
+        .map(|entry| entry.id.clone())
+        .collect()
+    };
+    let total = ids.len();
+    for id in &ids {
+      let still_unmatched = self
+        .library_entry(id)
+        .map(|entry| entry.entity_id.is_none())
+        .unwrap_or(false);
+      if !still_unmatched {
+        continue;
+      }
+      let _ = self.match_library_metadata(id).await;
+    }
+    let matched = ids
+      .iter()
+      .filter(|id| {
+        self
+          .library_entry(id)
+          .map(|entry| entry.entity_id.is_some())
+          .unwrap_or(false)
+      })
+      .count();
+    let failed = total.saturating_sub(matched);
+    Ok(json!({
+      "total": total,
+      "matched": matched,
+      "failed": failed,
+    }))
   }
 
   pub fn snapshot(&self) -> Value {
@@ -1987,6 +2790,7 @@ impl AppState {
         "version": self.app_version,
         "downloadsDir": self.download_dir.to_string_lossy(),
         "platform": std::env::consts::OS,
+        "mediaBase": self.media_base,
       },
       "torrents": torrents,
       "library": library_json,
@@ -2043,10 +2847,18 @@ impl AppState {
           None
         }),
       );
-      object.insert(
-        "posterUrl".to_string(),
-        json!(local_poster.or_else(|| entry.poster_url.clone())),
-      );
+      let poster_url = local_poster.or_else(|| entry.poster_url.clone());
+      let thumb_url = if exists && entry.media_type == "video" && poster_url.is_none() {
+        Some(format!(
+          "{}/thumb/{}",
+          self.media_base,
+          library::encode_component(&entry.id)
+        ))
+      } else {
+        None
+      };
+      object.insert("posterUrl".to_string(), json!(poster_url));
+      object.insert("thumbUrl".to_string(), json!(thumb_url));
     }
     value
   }
@@ -2098,6 +2910,25 @@ impl AppState {
       .as_ref()
       .map(|live| live.download_speed.as_bytes())
       .unwrap_or(0);
+    let upload_speed = stats
+      .live
+      .as_ref()
+      .map(|live| live.upload_speed.as_bytes())
+      .unwrap_or(0);
+    let seeders = stats
+      .live
+      .as_ref()
+      .map(|live| live.snapshot.peer_stats.live_seeders)
+      .unwrap_or(0);
+    let mut trackers: Vec<String> = entry
+      .handle
+      .shared
+      .trackers
+      .iter()
+      .map(|tracker| tracker.to_string())
+      .collect();
+    trackers.sort();
+    let output_folder = entry.handle.output_folder().to_string_lossy().to_string();
     let total_files = total_files.unwrap_or(0);
     let error = stats
       .error
@@ -2226,7 +3057,13 @@ impl AppState {
       "addedAt": entry.added_at,
       "totalLength": total_length,
       "peers": peers,
+      "seeders": seeders,
       "speed": speed,
+      "uploadSpeed": upload_speed,
+      "downloadedBytes": stats.progress_bytes,
+      "uploadedBytes": stats.uploaded_bytes,
+      "trackers": trackers,
+      "outputFolder": output_folder,
       "files": files,
       "filesTotal": total_files,
       "filesTruncated": total_files > files.len(),
@@ -2315,3 +3152,876 @@ impl AppState {
     files
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use axum::extract::State as AxumState;
+  use axum::http::{header, StatusCode, Uri};
+  use axum::response::IntoResponse;
+  use axum::routing::any;
+  use axum::{Json, Router};
+
+  static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+  async fn mock_cinemeta(AxumState(base): AxumState<String>, uri: Uri) -> impl IntoResponse {
+    let path = uri.path();
+    if path == "/poster.jpg" {
+      return (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/jpeg")],
+        vec![0xffu8, 0xd8, 0xff, 0xd9],
+      )
+        .into_response();
+    }
+    if path == "/" {
+      return (
+        StatusCode::OK,
+        Json(json!({
+          "data": {
+            "Page": {
+              "media": [{
+                "id": 16498,
+                "title": { "romaji": "Shingeki no Kyojin", "english": "Attack on Titan" },
+                "synonyms": ["AoT"],
+                "startDate": { "year": 2013 },
+                "coverImage": { "large": format!("{base}/poster.jpg") },
+                "averageScore": 85,
+                "episodes": 25,
+                "format": "TV"
+              }]
+            }
+          }
+        })),
+      )
+        .into_response();
+    }
+    let metas = if path.starts_with("/catalog/movie/top/search=")
+      && (path.contains("From") || path.contains("Beijing"))
+    {
+      json!([{
+        "id": "tt0113243",
+        "type": "movie",
+        "name": "From Beijing with Love",
+        "releaseInfo": "1994",
+        "poster": format!("{base}/poster.jpg"),
+        "imdbRating": "7.1"
+      }, {
+        "id": "tt9999999",
+        "type": "movie",
+        "name": "From Beijing with Love: Alternate",
+        "releaseInfo": "1994",
+        "poster": format!("{base}/poster.jpg"),
+        "imdbRating": "6.5"
+      }])
+    } else if path.starts_with("/catalog/series/top/search=") && path.contains("Mentalist") {
+      json!([{
+        "id": "tt1196946",
+        "type": "series",
+        "name": "The Mentalist",
+        "releaseInfo": "2008–2015",
+        "poster": format!("{base}/poster.jpg"),
+        "imdbRating": "8.1"
+      }])
+    } else if path.starts_with("/catalog/series/top/search=")
+      && (path.contains("Attack") || path.contains("Titan"))
+    {
+      json!([{
+        "id": "tt2560140",
+        "type": "series",
+        "name": "Attack on Titan",
+        "releaseInfo": "2013–2023",
+        "poster": format!("{base}/poster.jpg"),
+        "imdbRating": "9.1"
+      }])
+    } else {
+      json!([])
+    };
+    (StatusCode::OK, Json(json!({ "metas": metas }))).into_response()
+  }
+
+  #[tokio::test]
+  async fn matches_local_library_metadata_and_siblings() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let app = Router::new()
+      .fallback(any(mock_cinemeta))
+      .with_state(base.clone());
+    let server = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+
+    let previous = std::env::var("STREAMI_CINEMETA_BASE").ok();
+    let previous_anilist = std::env::var("STREAMI_ANILIST_API").ok();
+    std::env::set_var("STREAMI_CINEMETA_BASE", &base);
+    std::env::set_var("STREAMI_ANILIST_API", &base);
+
+    let root = std::env::temp_dir().join(format!("streami-match-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let ffmpeg_path = ffmpeg::resolve_ffmpeg_path(None);
+    let state = Arc::new(AppState::new(
+      None,
+      data_dir.clone(),
+      download_dir.clone(),
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      ffmpeg_path.clone(),
+    ));
+
+    let movie_path = download_dir
+      .join("From.Beijing.With.Love.1994.CHINESE.1080p.BluRay.x264.AAC5.1-[YTS.MX].mp4");
+    std::fs::write(&movie_path, b"video").unwrap();
+    let movie = state
+      .add_local_video(&movie_path.to_string_lossy())
+      .unwrap();
+    let movie_id = movie.get("id").and_then(Value::as_str).unwrap().to_string();
+    let matched = state.match_library_metadata(&movie_id).await.unwrap();
+    assert_eq!(
+      matched.get("entityTitle").and_then(Value::as_str),
+      Some("From Beijing with Love")
+    );
+    assert_eq!(
+      matched.get("entityType").and_then(Value::as_str),
+      Some("movie")
+    );
+    assert_eq!(matched.get("matchedCount").and_then(Value::as_u64), Some(1));
+    let movie_entry = state.library_entry(&movie_id).unwrap();
+    assert_eq!(movie_entry.title, "From Beijing with Love");
+    assert_eq!(movie_entry.entity_id.as_deref(), Some("tt0113243"));
+
+    let episode_one = download_dir.join("The.Mentalist.S01E07.1080p.BluRay.x265-KONTRAST.mkv");
+    let episode_two = download_dir.join("The.Mentalist.S01E08.1080p.BluRay.x265-KONTRAST.mkv");
+    std::fs::write(&episode_one, b"video").unwrap();
+    std::fs::write(&episode_two, b"video").unwrap();
+    let first = state
+      .add_local_video(&episode_one.to_string_lossy())
+      .unwrap();
+    let second = state
+      .add_local_video(&episode_two.to_string_lossy())
+      .unwrap();
+    let first_id = first.get("id").and_then(Value::as_str).unwrap().to_string();
+    let second_id = second.get("id").and_then(Value::as_str).unwrap().to_string();
+    let matched = state.match_library_metadata(&first_id).await.unwrap();
+    assert_eq!(
+      matched.get("entityTitle").and_then(Value::as_str),
+      Some("The Mentalist")
+    );
+    assert_eq!(
+      matched.get("entityType").and_then(Value::as_str),
+      Some("series")
+    );
+    assert_eq!(matched.get("matchedCount").and_then(Value::as_u64), Some(2));
+    let first_entry = state.library_entry(&first_id).unwrap();
+    let second_entry = state.library_entry(&second_id).unwrap();
+    assert_eq!(first_entry.entity_id.as_deref(), Some("tt1196946"));
+    assert_eq!(second_entry.entity_id.as_deref(), Some("tt1196946"));
+    assert_eq!(first_entry.title, "The Mentalist S01E07");
+    assert_eq!(second_entry.title, "The Mentalist S01E08");
+    assert_eq!(first_entry.season, Some(1));
+    assert_eq!(first_entry.episode, Some(7));
+    assert_eq!(second_entry.season, Some(1));
+    assert_eq!(second_entry.episode, Some(8));
+
+    let anime_path = download_dir.join("[Trix] Shingeki no Kyojin S01E05 (1080p).mkv");
+    std::fs::write(&anime_path, b"video").unwrap();
+    let anime = state
+      .add_local_video(&anime_path.to_string_lossy())
+      .unwrap();
+    let anime_id = anime.get("id").and_then(Value::as_str).unwrap().to_string();
+    let matched = state.match_library_metadata(&anime_id).await.unwrap();
+    assert_eq!(
+      matched.get("entityTitle").and_then(Value::as_str),
+      Some("Attack on Titan")
+    );
+    assert_eq!(
+      matched.get("entityType").and_then(Value::as_str),
+      Some("series")
+    );
+    let anime_entry = state.library_entry(&anime_id).unwrap();
+    assert_eq!(anime_entry.entity_id.as_deref(), Some("tt2560140"));
+    assert_eq!(anime_entry.title, "Attack on Titan S01E05");
+    assert_eq!(anime_entry.season, Some(1));
+    assert_eq!(anime_entry.episode, Some(5));
+
+    assert!(state.auto_match_local_enabled());
+    let updated = state.update_settings(&json!({ "autoMatchLocal": false }));
+    assert_eq!(
+      updated.get("autoMatchLocal").and_then(Value::as_bool),
+      Some(false)
+    );
+    assert!(!state.auto_match_local_enabled());
+    state.update_settings(&json!({ "autoMatchLocal": true }));
+    assert!(state.auto_match_local_enabled());
+
+    let episode_three = download_dir.join("The.Mentalist.S01E09.1080p.BluRay.x265-KONTRAST.mkv");
+    let movie_two = download_dir.join("From.Beijing.With.Love.1994.1080p.BluRay.x264.mp4");
+    std::fs::write(&episode_three, b"video").unwrap();
+    std::fs::write(&movie_two, b"video").unwrap();
+    let third = state
+      .add_local_video(&episode_three.to_string_lossy())
+      .unwrap();
+    let movie_two_added = state
+      .add_local_video(&movie_two.to_string_lossy())
+      .unwrap();
+    let third_id = third.get("id").and_then(Value::as_str).unwrap().to_string();
+    let movie_two_id = movie_two_added
+      .get("id")
+      .and_then(Value::as_str)
+      .unwrap()
+      .to_string();
+    let bulk = state.match_unmatched_library_metadata().await.unwrap();
+    assert_eq!(bulk.get("total").and_then(Value::as_u64), Some(2));
+    assert_eq!(bulk.get("matched").and_then(Value::as_u64), Some(2));
+    assert_eq!(bulk.get("failed").and_then(Value::as_u64), Some(0));
+    assert_eq!(
+      state.library_entry(&third_id).unwrap().entity_id.as_deref(),
+      Some("tt1196946")
+    );
+    assert_eq!(
+      state
+        .library_entry(&movie_two_id)
+        .unwrap()
+        .entity_id
+        .as_deref(),
+      Some("tt0113243")
+    );
+
+    let candidates = state.library_metadata_candidates(&movie_id).await.unwrap();
+    let list = candidates
+      .get("candidates")
+      .and_then(Value::as_array)
+      .unwrap();
+    assert!(list.len() >= 2);
+    assert_eq!(
+      list[0].get("name").and_then(Value::as_str),
+      Some("From Beijing with Love")
+    );
+    assert_eq!(
+      list[0].get("current").and_then(Value::as_bool),
+      Some(true)
+    );
+    let alternate = list
+      .iter()
+      .find(|candidate| candidate.get("id").and_then(Value::as_str) == Some("tt9999999"))
+      .cloned()
+      .unwrap();
+    let applied = state
+      .apply_library_metadata(&movie_id, &alternate)
+      .await
+      .unwrap();
+    assert_eq!(
+      applied.get("entityTitle").and_then(Value::as_str),
+      Some("From Beijing with Love: Alternate")
+    );
+    assert_eq!(
+      state.library_entry(&movie_id).unwrap().entity_id.as_deref(),
+      Some("tt9999999")
+    );
+    assert!(state
+      .apply_library_metadata(
+        &movie_id,
+        &json!({ "id": "bad", "type": "movie", "name": "Bad" })
+      )
+      .await
+      .is_err());
+    let cleared = state.clear_library_metadata(&movie_id).unwrap();
+    assert_eq!(cleared.get("clearedCount").and_then(Value::as_u64), Some(2));
+    let cleared_entry = state.library_entry(&movie_id).unwrap();
+    assert_eq!(cleared_entry.entity_id, None);
+    assert_eq!(cleared_entry.entity_title, None);
+    assert!(cleared_entry.title.contains("From Beijing With Love"));
+    assert_eq!(state.library_entry(&movie_two_id).unwrap().entity_id, None);
+
+    let anime_candidates = state.library_metadata_candidates(&anime_id).await.unwrap();
+    let anime_list = anime_candidates
+      .get("candidates")
+      .and_then(Value::as_array)
+      .unwrap();
+    assert!(anime_list
+      .iter()
+      .any(|candidate| candidate.get("id").and_then(Value::as_str) == Some("anilist:16498")));
+    assert!(anime_list
+      .iter()
+      .any(|candidate| candidate.get("id").and_then(Value::as_str) == Some("tt2560140")));
+
+    let cleared_series = state.clear_library_metadata(&first_id).unwrap();
+    assert_eq!(
+      cleared_series.get("clearedCount").and_then(Value::as_u64),
+      Some(3)
+    );
+    assert_eq!(state.library_entry(&first_id).unwrap().entity_id, None);
+    assert_eq!(state.library_entry(&second_id).unwrap().entity_id, None);
+    assert_eq!(state.library_entry(&third_id).unwrap().entity_id, None);
+
+    if let Some(ffmpeg_path) = ffmpeg_path {
+      let tagged_path = download_dir.join("video1.mp4");
+      let status = std::process::Command::new(&ffmpeg_path)
+        .args([
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=64x64:d=1",
+          "-c:v",
+          "libx264",
+          "-metadata",
+          "title=The Mentalist",
+          "-metadata",
+          "show=The Mentalist",
+          "-metadata",
+          "season_number=1",
+          "-metadata",
+          "episode_sort=7",
+          "-metadata",
+          "date=2008-09-23",
+        ])
+        .arg(&tagged_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+      if status.map(|status| status.success()).unwrap_or(false) {
+        let added = state
+          .add_local_video(&tagged_path.to_string_lossy())
+          .unwrap();
+        let tagged_id = added.get("id").and_then(Value::as_str).unwrap().to_string();
+        let matched = state.match_library_metadata(&tagged_id).await.unwrap();
+        assert_eq!(
+          matched.get("entityTitle").and_then(Value::as_str),
+          Some("The Mentalist")
+        );
+        assert_eq!(
+          matched.get("entityType").and_then(Value::as_str),
+          Some("series")
+        );
+        let tagged_entry = state.library_entry(&tagged_id).unwrap();
+        assert_eq!(tagged_entry.title, "The Mentalist S01E07");
+        assert_eq!(tagged_entry.season, Some(1));
+        assert_eq!(tagged_entry.episode, Some(7));
+        let snapshot = state.snapshot();
+        let tagged_snapshot = snapshot
+          .get("library")
+          .and_then(Value::as_array)
+          .unwrap()
+          .iter()
+          .find(|entry| entry.get("id").and_then(Value::as_str) == Some(tagged_id.as_str()))
+          .unwrap();
+        assert!(tagged_snapshot
+          .get("thumbUrl")
+          .and_then(Value::as_str)
+          .is_some());
+
+        let media_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let media_address = media_listener.local_addr().unwrap();
+        let media_state = state.clone();
+        let media_server = tokio::spawn(async move {
+          let _ = axum::serve(media_listener, crate::media::router(media_state)).await;
+        });
+        let thumb_url = format!(
+          "http://{media_address}/{}/thumb/{}",
+          state.token,
+          library::encode_component(&tagged_id)
+        );
+        let response = reqwest::get(&thumb_url).await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+          response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+          Some("image/jpeg")
+        );
+        let bytes = response.bytes().await.unwrap();
+        assert!(bytes.len() > 100);
+        assert_eq!(&bytes[..2], &[0xff, 0xd8]);
+        let thumbnails = std::fs::read_dir(download_dir.join(".streami").join("thumbnails"))
+          .unwrap()
+          .count();
+        assert_eq!(thumbnails, 1);
+        media_server.abort();
+
+        let cache_path = data_dir.join("probe-cache.json");
+        assert!(cache_path.is_file());
+        let cached: HashMap<String, Probe> =
+          serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        let tagged_prefix = format!("local:{tagged_id}:");
+        assert!(cached.keys().any(|key| key.starts_with(&tagged_prefix)));
+        let reloaded = AppState::new(
+          None,
+          data_dir.clone(),
+          download_dir.clone(),
+          "token".to_string(),
+          "http://127.0.0.1:1".to_string(),
+          Some(ffmpeg_path.clone()),
+        );
+        assert!(reloaded
+          .probes
+          .lock()
+          .await
+          .keys()
+          .any(|key| key.starts_with(&tagged_prefix)));
+        state.clear_cache("probe", None).await.unwrap();
+        assert!(!cache_path.is_file());
+        assert!(state.probes.lock().await.is_empty());
+      }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    if let Some(previous) = previous {
+      std::env::set_var("STREAMI_CINEMETA_BASE", previous);
+    } else {
+      std::env::remove_var("STREAMI_CINEMETA_BASE");
+    }
+    if let Some(previous) = previous_anilist {
+      std::env::set_var("STREAMI_ANILIST_API", previous);
+    } else {
+      std::env::remove_var("STREAMI_ANILIST_API");
+    }
+    server.abort();
+  }
+  async fn mock_subtitle_services(
+    AxumState((_base, requests)): AxumState<(String, Arc<Mutex<Vec<String>>>)>,
+    uri: Uri,
+  ) -> impl IntoResponse {
+    let path = uri.path().to_string();
+    requests.lock().unwrap().push(path.clone());
+    if path.starts_with("/catalog/series/top/search=") && path.contains("Mentalist") {
+      return (
+        StatusCode::OK,
+        Json(json!({
+          "metas": [{
+            "id": "tt1196946",
+            "type": "series",
+            "name": "The Mentalist",
+            "releaseInfo": "2008–2015"
+          }]
+        })),
+      )
+        .into_response();
+    }
+    if path == "/subtitles/series/tt1196946:1:7.json" {
+      return (
+        StatusCode::OK,
+        Json(json!({
+          "subtitles": [{
+            "url": "https://opensubtitles-v3.strem.io/subtitle/1.srt",
+            "lang": "en",
+            "subtitleFileName": "The.Mentalist.S01E07.srt",
+            "movieReleaseName": "The.Mentalist.S01E07.1080p.BluRay.x265-KONTRAST",
+            "releaseGroup": "KONTRAST",
+            "SubEncoding": "UTF-8"
+          }]
+        })),
+      )
+        .into_response();
+    }
+    (StatusCode::OK, Json(json!({ "metas": [], "subtitles": [] }))).into_response()
+  }
+
+  #[tokio::test]
+  async fn online_subtitle_query_overrides_imdb_id_and_keeps_episode() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let app = Router::new()
+      .fallback(any(mock_subtitle_services))
+      .with_state((base.clone(), requests.clone()));
+    let server = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+
+    let previous_cinemeta = std::env::var("STREAMI_CINEMETA_BASE").ok();
+    let previous_opensubtitles = std::env::var("STREAMI_OPENSUBTITLES_BASE").ok();
+    std::env::set_var("STREAMI_CINEMETA_BASE", &base);
+    std::env::set_var("STREAMI_OPENSUBTITLES_BASE", &base);
+
+    let root = std::env::temp_dir().join(format!("streami-subtitle-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let state = Arc::new(AppState::new(
+      None,
+      data_dir.clone(),
+      download_dir.clone(),
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    ));
+    let target = json!({ "kind": "library", "id": "test" });
+    let result = state
+      .search_online_subtitles(
+        &target,
+        &crate::subtitles::OnlineSubtitleOptions {
+          hint: Some("The.Mentalist.S01E07.1080p.BluRay.x265-KONTRAST.mkv".to_string()),
+          query: Some("The Mentalist".to_string()),
+          preferred_language: Some("en".to_string()),
+          imdb_id: Some("tt0000001".to_string()),
+          imdb_type: Some("series".to_string()),
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(
+      result.get("resolvedTitle").and_then(Value::as_str),
+      Some("The Mentalist")
+    );
+    let tracks = result.get("tracks").and_then(Value::as_array).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].get("language").and_then(Value::as_str), Some("en"));
+    assert_eq!(
+      tracks[0].get("fileName").and_then(Value::as_str),
+      Some("The.Mentalist.S01E07.srt")
+    );
+    assert_eq!(
+      tracks[0].get("releaseGroup").and_then(Value::as_str),
+      Some("KONTRAST")
+    );
+    assert!(tracks[0].get("score").and_then(Value::as_i64).unwrap_or(0) > 0);
+    let paths = requests.lock().unwrap().clone();
+    assert!(paths
+      .iter()
+      .any(|path| path.starts_with("/catalog/series/top/search=") && path.contains("Mentalist")));
+    assert!(paths.iter().any(|path| path == "/subtitles/series/tt1196946:1:7.json"));
+    assert!(!paths.iter().any(|path| path.contains("tt0000001")));
+
+    let _ = std::fs::remove_dir_all(&root);
+    if let Some(previous) = previous_cinemeta {
+      std::env::set_var("STREAMI_CINEMETA_BASE", previous);
+    } else {
+      std::env::remove_var("STREAMI_CINEMETA_BASE");
+    }
+    if let Some(previous) = previous_opensubtitles {
+      std::env::set_var("STREAMI_OPENSUBTITLES_BASE", previous);
+    } else {
+      std::env::remove_var("STREAMI_OPENSUBTITLES_BASE");
+    }
+    server.abort();
+  }
+
+  #[test]
+  fn imports_local_folder_and_skips_existing_videos() {
+    let root = std::env::temp_dir().join(format!("streami-folder-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    let import_dir = root.join("import");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    std::fs::create_dir_all(import_dir.join("Season 1")).unwrap();
+    std::fs::create_dir_all(import_dir.join(".hidden")).unwrap();
+    std::fs::write(import_dir.join("movie.mp4"), b"video").unwrap();
+    std::fs::write(import_dir.join("Season 1").join("episode1.mkv"), b"video").unwrap();
+    std::fs::write(import_dir.join("Season 1").join("episode2.mkv"), b"video").unwrap();
+    std::fs::write(import_dir.join("notes.txt"), b"text").unwrap();
+    std::fs::write(import_dir.join(".hidden").join("secret.mp4"), b"video").unwrap();
+    let state = Arc::new(AppState::new(
+      None,
+      data_dir,
+      download_dir,
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    ));
+    let result = state.add_local_folder(&import_dir.to_string_lossy()).unwrap();
+    assert_eq!(result.get("total").and_then(Value::as_u64), Some(3));
+    assert_eq!(result.get("addedCount").and_then(Value::as_u64), Some(3));
+    assert_eq!(result.get("skippedCount").and_then(Value::as_u64), Some(0));
+    assert_eq!(
+      state.snapshot().get("library").and_then(Value::as_array).map(Vec::len),
+      Some(3)
+    );
+    let first_id = result
+      .get("added")
+      .and_then(Value::as_array)
+      .and_then(|items| items.first())
+      .and_then(|item| item.get("id"))
+      .and_then(Value::as_str)
+      .unwrap()
+      .to_string();
+    {
+      let mut persisted = lock(&state.state);
+      let entry = persisted.library.iter_mut().find(|entry| entry.id == first_id).unwrap();
+      entry.title = "Matched Title".to_string();
+      entry.entity_id = Some("tt1234567".to_string());
+    }
+    let again = state.add_local_folder(&import_dir.to_string_lossy()).unwrap();
+    assert_eq!(again.get("addedCount").and_then(Value::as_u64), Some(0));
+    assert_eq!(again.get("skippedCount").and_then(Value::as_u64), Some(3));
+    let entry = state.library_entry(&first_id).unwrap();
+    assert_eq!(entry.title, "Matched Title");
+    assert_eq!(entry.entity_id.as_deref(), Some("tt1234567"));
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[tokio::test]
+  async fn transcodes_local_video_and_writes_cache() {
+    let Some(ffmpeg_path) = ffmpeg::resolve_ffmpeg_path(None) else {
+      return;
+    };
+    let root = std::env::temp_dir().join(format!("streami-transcode-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let video_path = download_dir.join("sample.mkv");
+    let status = std::process::Command::new(&ffmpeg_path)
+      .args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=64x64:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=1",
+        "-c:v",
+        "mpeg4",
+        "-c:a",
+        "aac",
+        "-shortest",
+      ])
+      .arg(&video_path)
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .status();
+    if !status.map(|status| status.success()).unwrap_or(false) {
+      let _ = std::fs::remove_dir_all(&root);
+      return;
+    }
+    let state = Arc::new(AppState::new(
+      None,
+      data_dir.clone(),
+      download_dir.clone(),
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      Some(ffmpeg_path),
+    ));
+    let added = state
+      .add_local_video(&video_path.to_string_lossy())
+      .unwrap();
+    let id = added.get("id").and_then(Value::as_str).unwrap().to_string();
+    let info = state.get_library_media_info(&id, None).await.unwrap();
+    assert_eq!(info.get("videoCodec").and_then(Value::as_str), Some("mpeg4"));
+    assert_eq!(info.get("audioCodec").and_then(Value::as_str), Some("aac"));
+    assert_eq!(info.get("videoWidth").and_then(Value::as_u64), Some(64));
+    assert_eq!(info.get("videoHeight").and_then(Value::as_u64), Some(64));
+    assert_eq!(info.get("videoTranscode").and_then(Value::as_bool), Some(true));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let media_state = state.clone();
+    let server = tokio::spawn(async move {
+      let _ = axum::serve(listener, crate::media::router(media_state)).await;
+    });
+    let url = format!(
+      "http://{address}/{}/local/{}",
+      state.token,
+      library::encode_component(&id)
+    );
+    let response = reqwest::get(&url).await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+      response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok()),
+      Some("video/mp4")
+    );
+    let bytes = response.bytes().await.unwrap();
+    assert!(bytes.len() > 100);
+    let cache_files = std::fs::read_dir(data_dir.join("transcodes"))
+      .unwrap()
+      .count();
+    assert_eq!(cache_files, 1);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn merges_embedded_tags_into_parsed_media() {
+    let parsed = library::parse_media_name("video1.mp4");
+    let probe = Probe {
+      video_codec: None,
+      audio_codec: None,
+      video_width: None,
+      video_height: None,
+      video_bitrate: None,
+      audio_bitrate: None,
+      needs_audio_transcode: false,
+      duration: None,
+      audios: Vec::new(),
+      subtitles: Vec::new(),
+      media_title: Some("The Mentalist".to_string()),
+      show: Some("The Mentalist".to_string()),
+      season: Some(1),
+      episode: Some(7),
+      year: Some(2008),
+    };
+    let merged = parsed_media_with_probe(parsed, &probe);
+    assert_eq!(merged.title, "The Mentalist");
+    assert_eq!(merged.season, Some(1));
+    assert_eq!(merged.episode, Some(7));
+    assert_eq!(merged.year, Some(2008));
+
+    let parsed = library::parse_media_name("video2.mp4");
+    let probe = Probe {
+      video_codec: None,
+      audio_codec: None,
+      video_width: None,
+      video_height: None,
+      video_bitrate: None,
+      audio_bitrate: None,
+      needs_audio_transcode: false,
+      duration: None,
+      audios: Vec::new(),
+      subtitles: Vec::new(),
+      media_title: Some("The Mentalist S01E07".to_string()),
+      show: None,
+      season: None,
+      episode: None,
+      year: None,
+    };
+    let merged = parsed_media_with_probe(parsed, &probe);
+    assert_eq!(merged.title, "The Mentalist");
+    assert_eq!(merged.season, Some(1));
+    assert_eq!(merged.episode, Some(7));
+
+    let parsed = library::parse_media_name("From.Beijing.With.Love.1994.1080p.mp4");
+    let probe = Probe {
+      video_codec: None,
+      audio_codec: None,
+      video_width: None,
+      video_height: None,
+      video_bitrate: None,
+      audio_bitrate: None,
+      needs_audio_transcode: false,
+      duration: None,
+      audios: Vec::new(),
+      subtitles: Vec::new(),
+      media_title: Some("From Beijing with Love".to_string()),
+      show: None,
+      season: None,
+      episode: None,
+      year: Some(1994),
+    };
+    let merged = parsed_media_with_probe(parsed, &probe);
+    assert_eq!(merged.title, "From Beijing with Love");
+    assert_eq!(merged.year, Some(1994));
+  }
+
+  #[test]
+  fn updates_download_limit_setting() {
+    let root = std::env::temp_dir().join(format!("streami-download-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let state = AppState::new(
+      None,
+      data_dir.clone(),
+      download_dir,
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    );
+    assert_eq!(
+      state.settings_json().get("downloadLimitKbps").and_then(Value::as_u64),
+      Some(0)
+    );
+    let updated = state.update_settings(&json!({ "downloadLimitKbps": 1024 }));
+    assert_eq!(
+      updated.get("downloadLimitKbps").and_then(Value::as_u64),
+      Some(1024)
+    );
+    assert_eq!(AppSettings::load(&data_dir).download_limit_kbps, 1024);
+    let updated = state.update_settings(&json!({ "downloadLimitKbps": 99999999 }));
+    assert_eq!(
+      updated.get("downloadLimitKbps").and_then(Value::as_u64),
+      Some(1_000_000)
+    );
+    let updated = state.update_settings(&json!({ "downloadLimitKbps": 0 }));
+    assert_eq!(
+      updated.get("downloadLimitKbps").and_then(Value::as_u64),
+      Some(0)
+    );
+    assert_eq!(download_limit_bps(0), None);
+    assert_eq!(
+      download_limit_bps(1).map(|value| value.get()),
+      Some(64 * 1024)
+    );
+    assert_eq!(
+      download_limit_bps(1024).map(|value| value.get()),
+      Some(1024 * 1024)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[tokio::test]
+  async fn pauses_and_resumes_all_downloads() {
+    let root = std::env::temp_dir().join(format!("streami-pause-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let state = Arc::new(AppState::new(
+      None,
+      data_dir,
+      download_dir,
+      "token".to_string(),
+      "http://127.0.0.1:1".to_string(),
+      None,
+    ));
+    let record = |hash: &str, status: &str| DownloadRecord {
+      info_hash: hash.to_string(),
+      name: hash.to_string(),
+      status: status.to_string(),
+      started_at: "2026-01-01T00:00:00Z".to_string(),
+      queued_at: "2026-01-01T00:00:00Z".to_string(),
+      file_indices: vec![0],
+      files_meta: Vec::new(),
+      entity: None,
+      error: None,
+    };
+    {
+      let mut persisted = lock(&state.state);
+      persisted.downloads = vec![
+        record("a", "downloading"),
+        record("b", "queued"),
+        record("c", "paused"),
+        record("d", "error"),
+      ];
+    }
+    let paused = state.pause_all_downloads().await.unwrap();
+    assert_eq!(paused.get("paused").and_then(Value::as_u64), Some(2));
+    {
+      let persisted = lock(&state.state);
+      let statuses: Vec<&str> = persisted.downloads.iter().map(|download| download.status.as_str()).collect();
+      assert_eq!(statuses, vec!["paused", "paused", "paused", "error"]);
+    }
+    let resumed = state.resume_all_downloads().await.unwrap();
+    assert_eq!(resumed.get("resumed").and_then(Value::as_u64), Some(3));
+    {
+      let persisted = lock(&state.state);
+      let statuses: Vec<&str> = persisted.downloads.iter().map(|download| download.status.as_str()).collect();
+      assert_eq!(statuses, vec!["queued", "queued", "queued", "error"]);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+}
+

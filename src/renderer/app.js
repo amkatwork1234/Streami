@@ -5,6 +5,12 @@
   const GENRES = ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Thriller', 'War', 'Western']
   const ANIME_GENRES = ['Action', 'Adventure', 'Comedy', 'Drama', 'Ecchi', 'Fantasy', 'Horror', 'Mahou Shoujo', 'Mecha', 'Music', 'Mystery', 'Psychological', 'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Supernatural', 'Thriller']
   const TORRENT_QUALITIES = ['4K', '1080p', '720p', 'SD', 'Other']
+  const SUBTITLE_LANGUAGES = [
+    ['en', 'English'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'],
+    ['pt', 'Portuguese'], ['ru', 'Russian'], ['ja', 'Japanese'], ['ko', 'Korean'],
+    ['zh', 'Chinese'], ['hi', 'Hindi'], ['tr', 'Turkish'], ['nl', 'Dutch'],
+    ['pl', 'Polish'], ['it', 'Italian'], ['ar', 'Arabic'], ['my', 'Burmese']
+  ]
   const TORRENT_SEEDER_FILTERS = [0, 1, 5, 10, 25, 50]
   const DIRECT_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac'])
   const RESUME_MIN_SECONDS = 5
@@ -45,14 +51,21 @@
     },
     expanded: new Set(),
     expandedSeries: new Set(),
+    matching: new Set(),
+    matchingAll: false,
     libraryView: {
       query: '',
       filter: 'all',
       sort: 'recent'
     },
     fileOrder: new Map(),
+    fileQueries: new Map(),
     fullTorrentFiles: new Map(),
     modal: null,
+    metadataMatch: null,
+    subtitleSearch: null,
+    torrentDetails: null,
+    mediaInfo: null,
     addBusy: false,
     openBusy: false,
     discover: {
@@ -121,7 +134,16 @@
       loading: false,
       error: null,
       dirty: false,
-      pending: new Set()
+      pending: new Set(),
+      addonSettings: {}
+    },
+    addons: {
+      items: [],
+      loading: false,
+      loaded: false,
+      error: null,
+      active: new Map(),
+      syncing: null
     },
     subtitles: {
       stream: emptySubtitleState(),
@@ -160,11 +182,15 @@
     streamLoaderSub: byId('stream-loader-sub'),
     streamRetry: byId('stream-retry'),
     streamTitle: byId('stream-title'),
+    streamNowPill: byId('stream-now-pill'),
+    streamNowLabel: byId('stream-now-label'),
     streamSub: byId('stream-sub'),
     streamStats: byId('stream-stats'),
     streamSaveSlot: byId('stream-save-slot'),
     streamSubtitleSelect: byId('stream-subtitle-select'),
     streamSubtitleSave: byId('stream-subtitle-save'),
+    streamSubtitleTranslate: byId('stream-subtitle-translate'),
+    streamSubtitleExport: byId('stream-subtitle-export'),
     streamAudioGroup: byId('stream-audio-group'),
     streamAudioSelect: byId('stream-audio-select'),
     streamSpeedSelect: byId('stream-speed-select'),
@@ -176,6 +202,10 @@
     playerFiles: byId('player-files'),
     closeToTray: byId('close-to-tray'),
     maxDownloads: byId('max-downloads'),
+    downloadLimit: byId('download-limit'),
+    autoMatchLocal: byId('auto-match-local'),
+    hardwareTranscode: byId('hardware-transcode'),
+    matchAllLibrary: byId('match-all-library'),
     subtitleLanguage: byId('subtitle-language'),
     subtitleSize: byId('subtitle-size'),
     subtitleBackground: byId('subtitle-background'),
@@ -192,6 +222,8 @@
     localAudioSelect: byId('local-audio-select'),
     localSubtitleSelect: byId('local-subtitle-select'),
     localSubtitleSave: byId('local-subtitle-save'),
+    localSubtitleTranslate: byId('local-subtitle-translate'),
+    localSubtitleExport: byId('local-subtitle-export'),
     localSpeedSelect: byId('local-speed-select'),
     localPipButton: byId('local-pip-button'),
     localPipLabel: byId('local-pip-label'),
@@ -236,6 +268,9 @@
       onlineError: null,
       onlineDefaultId: null,
       onlineLabel: '',
+      onlineGeneration: 0,
+      hint: '',
+      onlineHints: {},
       activeVtt: null,
       activeLabel: '',
       activeLanguage: null,
@@ -243,7 +278,13 @@
       nativeText: '',
       rafId: null,
       userChosen: false,
-      autoTried: false
+      autoTried: false,
+      translate: false,
+      translationRequested: new Set(),
+      translationInFlight: false,
+      translationFailedAt: 0,
+      translationErrorShown: false,
+      translationGeneration: 0
     }
   }
 
@@ -285,6 +326,13 @@
   function formatSpeed (bytesPerSecond) {
     if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '0 B/s'
     return `${formatBytes(bytesPerSecond)}/s`
+  }
+
+  function formatBitrate (bitsPerSecond) {
+    const value = Number(bitsPerSecond)
+    if (!Number.isFinite(value) || value <= 0) return '—'
+    if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)} Mbps`
+    return `${Math.round(value / 1000)} kbps`
   }
 
   function formatEta (ms) {
@@ -967,6 +1015,10 @@
 
   function closeModal () {
     state.modal = null
+    state.metadataMatch = null
+    state.subtitleSearch = null
+    state.torrentDetails = null
+    state.mediaInfo = null
     els.modalRoot.innerHTML = ''
   }
 
@@ -993,6 +1045,200 @@
       if (cancelButton?.isConnected) cancelButton.disabled = false
       showToast(error?.message || 'Something went wrong.', 'error')
     }
+  }
+
+  async function copyText (text) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+        return true
+      }
+    } catch {}
+    try {
+      const area = document.createElement('textarea')
+      area.value = text
+      area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      const copied = document.execCommand('copy')
+      area.remove()
+      return copied
+    } catch {
+      return false
+    }
+  }
+
+  function torrentMagnet (torrent) {
+    const params = [`xt=urn:btih:${torrent.infoHash}`, `dn=${encodeURIComponent(torrent.name || '')}`]
+    for (const tracker of Array.isArray(torrent.trackers) ? torrent.trackers : []) {
+      if (tracker) params.push(`tr=${encodeURIComponent(tracker)}`)
+    }
+    return `magnet:?${params.join('&')}`
+  }
+
+  function torrentDetailsButton (torrent) {
+    return `<button class="icon-btn" type="button" data-action="open-torrent-details" data-hash="${esc(torrent.infoHash)}" title="Torrent details" aria-label="Torrent details for ${esc(torrent.name || 'torrent')}">${icon('info')}</button>`
+  }
+
+  function renderTorrentDetailsModal () {
+    const details = state.torrentDetails
+    if (!details) return
+    const torrent = findTorrent(details.hash)
+    if (!torrent) {
+      closeModal()
+      return
+    }
+    const download = torrent.download
+    let status = 'Ready'
+    if (torrent.status === 'error') status = 'Error'
+    else if (!torrent.ready) status = 'Loading'
+    else if (download?.status === 'paused') status = 'Paused'
+    else if (download?.status === 'queued') status = 'Queued'
+    else if (download?.status === 'error') status = 'Error'
+    else if (download?.status === 'downloading') status = 'Downloading'
+    const downloaded = Number(torrent.downloadedBytes) || 0
+    const uploaded = Number(torrent.uploadedBytes) || 0
+    const ratio = downloaded > 0 ? (uploaded / downloaded).toFixed(2) : uploaded > 0 ? '∞' : '0.00'
+    const peers = Number(torrent.peers) || 0
+    const seeders = Number(torrent.seeders) || 0
+    const rows = [
+      ['Name', torrent.name || 'Loading torrent…'],
+      ['Info hash', torrent.infoHash],
+      ['Status', status],
+      ['Size', formatBytes(torrent.totalLength)],
+      ['Files', String(Number.isFinite(torrent.filesTotal) ? torrent.filesTotal : (torrent.files?.length || 0))],
+      ['Progress', download ? `${Math.round(clamp01(download.progress) * 100)}%` : '—'],
+      ['Peers', `${peers} live · ${seeders} seeders`],
+      ['Download speed', formatSpeed(torrent.speed || 0)],
+      ['Upload speed', formatSpeed(torrent.uploadSpeed || 0)],
+      ['Downloaded', formatBytes(downloaded)],
+      ['Uploaded', formatBytes(uploaded)],
+      ['Ratio', ratio],
+      ['ETA', download?.etaMs != null ? formatEta(download.etaMs) : '—'],
+      ['Folder', torrent.outputFolder || '—']
+    ]
+    const rowsMarkup = rows.map(([label, value]) => `<div class="info-row"><span class="info-label">${esc(label)}</span><span class="info-value${label === 'Info hash' || label === 'Folder' ? ' is-mono' : ''}">${esc(value)}</span></div>`).join('')
+    const trackers = Array.isArray(torrent.trackers) ? torrent.trackers : []
+    const trackersMarkup = trackers.length
+      ? `<div class="info-section">
+          <div class="info-section-head"><span>Trackers</span><span>${trackers.length}</span></div>
+          <div class="info-trackers">${trackers.map((tracker) => `<span class="info-tracker">${esc(tracker)}</span>`).join('')}</div>
+        </div>`
+      : ''
+    els.modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal torrent-details-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-icon is-neutral">${icon('info')}</div>
+          <h2 id="modal-title">Torrent details</h2>
+          <div class="info-list">${rowsMarkup}</div>
+          ${trackersMarkup}
+          <div class="modal-actions">
+            <button class="btn btn-secondary" type="button" data-action="copy-torrent-magnet" data-hash="${esc(torrent.infoHash)}">${icon('link')}Copy magnet</button>
+            <button class="btn btn-secondary" type="button" data-action="open-torrent-folder" data-hash="${esc(torrent.infoHash)}">${icon('folder')}Open folder</button>
+            <button class="btn btn-primary" type="button" data-action="modal-cancel">Close</button>
+          </div>
+        </div>
+      </div>`
+  }
+
+  function openTorrentDetailsModal (hash) {
+    const torrent = findTorrent(hash)
+    if (!torrent) {
+      showToast('This torrent is no longer active.', 'error')
+      return
+    }
+    state.torrentDetails = { hash }
+    state.modal = { title: 'Torrent details', busy: false, onConfirm: async () => {} }
+    renderTorrentDetailsModal()
+  }
+
+  function mediaInfoRows (target) {
+    if (target === 'local') {
+      const entry = state.localPlayback ? findEntry(state.localPlayback.id) : null
+      if (!entry) return null
+      const info = state.localPlayback?.mediaInfo || {}
+      const audios = Array.isArray(info.audios) ? info.audios : []
+      const audioIndex = Number.isInteger(state.localPlayback?.audioIndex)
+        ? state.localPlayback.audioIndex
+        : Number.isInteger(info.audioIndex) ? info.audioIndex : 0
+      const currentAudio = audios[audioIndex]
+      const transcode = Boolean(info.transcode) || audioIndex > 0
+      const videoTranscode = Boolean(info.videoTranscode)
+      return {
+        title: entry.title || entry.fileName,
+        rows: [
+          ['File', entry.fileName || '—'],
+          ['Path', entry.localPath || entry.relativePath || '—'],
+          ['Size', formatBytes(entry.size)],
+          ['Duration', formatDuration(info.duration || entry.duration) || '—'],
+          ['Video codec', info.videoCodec || 'Unknown'],
+          ['Resolution', info.videoWidth && info.videoHeight ? `${info.videoWidth}×${info.videoHeight}` : '—'],
+          ['Video bitrate', formatBitrate(info.videoBitrate)],
+          ['Audio codec', info.audioCodec || 'Unknown'],
+          ['Audio bitrate', formatBitrate(info.audioBitrate)],
+          ['Audio tracks', audios.length ? `${audios.length}${currentAudio ? ` · ${currentAudio.label}` : ''}` : '—'],
+          ['Playback', transcode ? (videoTranscode ? 'Transcoding video + audio' : 'Transcoding audio') : 'Direct play'],
+          ['Source', entry.source === 'local' ? 'Local file' : 'Library download']
+        ]
+      }
+    }
+    const stream = state.activeStream
+    if (!stream) return null
+    const audios = Array.isArray(stream.audios) ? stream.audios : []
+    const audioIndex = Number.isInteger(stream.audioIndex) ? stream.audioIndex : 0
+    const currentAudio = audios[audioIndex]
+    return {
+      title: stream.title || stream.fileName || 'Stream',
+      rows: [
+        ['File', stream.fileName || '—'],
+        ['Size', formatBytes(stream.size)],
+        ['Duration', formatDuration(stream.duration) || '—'],
+        ['Video codec', stream.videoCodec || 'Unknown'],
+        ['Resolution', stream.videoWidth && stream.videoHeight ? `${stream.videoWidth}×${stream.videoHeight}` : '—'],
+        ['Video bitrate', formatBitrate(stream.videoBitrate)],
+        ['Audio codec', stream.audioCodec || 'Unknown'],
+        ['Audio bitrate', formatBitrate(stream.audioBitrate)],
+        ['Audio tracks', audios.length ? `${audios.length}${currentAudio ? ` · ${currentAudio.label}` : ''}` : '—'],
+        ['Playback', stream.transcode ? (stream.videoTranscode ? 'Transcoding video + audio' : 'Transcoding audio') : 'Direct play'],
+        ['Source', `Torrent ${String(stream.infoHash || '').slice(0, 12)}… · file #${Number(stream.fileIndex) || 0}`]
+      ]
+    }
+  }
+
+  function renderMediaInfoModal () {
+    const info = state.mediaInfo
+    if (!info) return
+    const data = mediaInfoRows(info.target)
+    if (!data) {
+      closeModal()
+      return
+    }
+    const rows = data.rows.map(([label, value]) => `<div class="info-row"><span class="info-label">${esc(label)}</span><span class="info-value${label === 'Path' || label === 'File' ? ' is-mono' : ''}">${esc(value)}</span></div>`).join('')
+    els.modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal media-info-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-icon is-neutral">${icon('info')}</div>
+          <h2 id="modal-title">Media info</h2>
+          <p class="metadata-match-file">${esc(data.title)}</p>
+          <div class="info-list">${rows}</div>
+          <div class="modal-actions">
+            <button class="btn btn-primary" type="button" data-action="modal-cancel">Close</button>
+          </div>
+        </div>
+      </div>`
+  }
+
+  function openMediaInfoModal (target) {
+    const normalized = target === 'local' ? 'local' : 'stream'
+    if (!mediaInfoRows(normalized)) {
+      showToast('No media is currently playing.', 'info')
+      return
+    }
+    state.mediaInfo = { target: normalized }
+    state.modal = { title: 'Media info', busy: false, onConfirm: async () => {} }
+    renderMediaInfoModal()
   }
 
   // -------------------------------------------------------------- navigation
@@ -1089,9 +1335,11 @@
     if (next === 'settings') {
       loadCacheInfo()
       loadAppSettings()
+      loadAddons()
     }
 
     if (next === 'player') {
+      restartNowPillAnimation()
       els.playbackZone.scrollIntoView({ behavior: 'instant', block: 'start' })
     }
   }
@@ -1197,6 +1445,9 @@
     for (const hash of state.fileOrder.keys()) {
       if (!activeHashes.has(hash)) state.fileOrder.delete(hash)
     }
+    for (const hash of state.fileQueries.keys()) {
+      if (!activeHashes.has(hash)) state.fileQueries.delete(hash)
+    }
     for (const hash of state.fullTorrentFiles.keys()) {
       if (!activeHashes.has(hash)) state.fullTorrentFiles.delete(hash)
     }
@@ -1205,6 +1456,7 @@
     reconcileLocal(snapshot)
     renderNav()
     renderCurrentView()
+    if (state.torrentDetails) renderTorrentDetailsModal()
 
     if (state.activeStream && state.view === 'player') {
       // reconcileStream may have queued a source change for the player zone.
@@ -1749,6 +2001,20 @@
     mseAppendNext()
   }
 
+  function restartNowPillAnimation () {
+    const bars = els.streamNowPill?.querySelectorAll('.eq i')
+    if (!bars?.length) return
+    for (const bar of bars) bar.style.animation = 'none'
+    void els.streamNowPill.offsetWidth
+    for (const bar of bars) bar.style.animation = ''
+  }
+
+  function showPlaybackZone () {
+    const wasHidden = els.playbackZone.classList.contains('hidden')
+    els.playbackZone.classList.remove('hidden')
+    if (wasHidden) restartNowPillAnimation()
+  }
+
   function renderPlaybackZone () {
     const stream = state.activeStream
     if (!stream) {
@@ -1760,7 +2026,7 @@
       return
     }
 
-    els.playbackZone.classList.remove('hidden')
+    showPlaybackZone()
     const key = `${stream.infoHash}:${stream.fileIndex}:${stream.url}`
     if (state.loadedStreamKey !== key) {
       state.loadedStreamKey = key
@@ -1774,9 +2040,22 @@
     if (androidPlayerActive('stream')) scheduleAndroidPlayerRect()
   }
 
+  function streamIsDownloaded (stream) {
+    if (!stream) return false
+    if (stream.local) return true
+    const torrent = state.snapshot?.torrents.find((item) => item.infoHash === stream.infoHash)
+    if (!torrent) return false
+    const file = torrentFilesFor(torrent).find((item) => item.index === stream.fileIndex)
+    return Boolean(file?.done || (file && file.progress >= 1))
+  }
+
   function renderPendingPlayback () {
     const pending = state.pendingStream
-    els.playbackZone.classList.remove('hidden')
+    const wasLocal = Boolean(els.streamNowPill?.classList.contains('is-local'))
+    showPlaybackZone()
+    if (els.streamNowLabel) els.streamNowLabel.textContent = 'Now streaming'
+    if (els.streamNowPill) els.streamNowPill.classList.remove('is-local')
+    if (wasLocal) restartNowPillAnimation()
     const torrent = findTorrent(pending.infoHash)
     setStreamLoader('loading', 'Preparing playback…', torrent?.peers
       ? `Connected to ${plural(torrent.peers, 'peer')}. Checking the video format.`
@@ -1796,6 +2075,11 @@
 
     els.streamTitle.textContent = stream.title
     els.streamTitle.title = stream.title
+    const downloaded = streamIsDownloaded(stream)
+    const wasLocal = Boolean(els.streamNowPill?.classList.contains('is-local'))
+    if (els.streamNowLabel) els.streamNowLabel.textContent = downloaded ? 'Now playing' : 'Now streaming'
+    if (els.streamNowPill) els.streamNowPill.classList.toggle('is-local', downloaded)
+    if (wasLocal && !downloaded) restartNowPillAnimation()
     const ext = extOf(stream.fileName) || 'VIDEO'
     const subParts = [ext, formatBytes(stream.size)]
     if (stream.local) subParts.push('Saved in Library')
@@ -1808,7 +2092,7 @@
       else if (!stream.videoTranscode) conversions.push('Converting to MP4')
       if (!stream.duration) conversions.push('seeking limited')
       subParts.push(conversions.join(' · '))
-    } else subParts.push('Streaming from torrent')
+    } else subParts.push(downloaded ? 'Downloaded' : 'Streaming from torrent')
     els.streamSub.textContent = subParts.join(' · ')
 
     const next = nextUpDescriptor('stream')
@@ -1872,7 +2156,7 @@
         if (androidPlayerAvailable()) {
           if (androidPlayerActive('stream')) {
             api.androidPlayer.play().catch(() => {})
-            els.playbackZone.classList.remove('hidden')
+            showPlaybackZone()
             renderPlaybackInfo()
             return
           }
@@ -1880,7 +2164,7 @@
           renderCurrentView()
           return
         }
-        els.playbackZone.classList.remove('hidden')
+        showPlaybackZone()
         const playPromise = els.streamVideo.play()
         if (playPromise?.catch) playPromise.catch(() => {})
         renderPlaybackInfo()
@@ -2173,7 +2457,7 @@
             </div>
             <div class="torrent-meta"><span>${esc(torrent.infoHash.slice(0, 12))}…</span>${peerCountMarkup(torrent)}</div>
           </div>
-          <div class="torrent-head-actions">${removeTorrentButton(torrent)}</div>
+          <div class="torrent-head-actions">${torrentDetailsButton(torrent)}${removeTorrentButton(torrent)}</div>
         </div>
         <div class="torrent-loading">
           <span class="spinner" aria-hidden="true"></span>
@@ -2195,7 +2479,7 @@
             </div>
             <div class="torrent-meta"><span>${esc(torrent.infoHash.slice(0, 12))}…</span></div>
           </div>
-          <div class="torrent-head-actions">${removeTorrentButton(torrent)}</div>
+          <div class="torrent-head-actions">${torrentDetailsButton(torrent)}${removeTorrentButton(torrent)}</div>
         </div>
         <div class="torrent-error">${icon('alert')}<div>${esc(torrent.error || 'This torrent stopped with an error.')}</div></div>
       </article>`
@@ -2208,7 +2492,18 @@
     return 4
   }
 
-  function renderReadyCard (torrent) {
+  function torrentFileQuery (hash) {
+    return state.fileQueries.get(hash) || ''
+  }
+
+  function torrentFileMatches (file, query) {
+    const tokens = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (!tokens.length) return true
+    const haystack = `${file.name || ''} ${file.path || ''}`.toLowerCase()
+    return tokens.every((token) => haystack.includes(token))
+  }
+
+  function renderTorrentFileList (torrent) {
     const download = torrent.download
     const selectedSet = new Set(download?.fileIndices || [])
     const savedSet = new Set(state.snapshot.library.filter((entry) => entry.infoHash === torrent.infoHash).map((entry) => entry.fileIndex))
@@ -2217,7 +2512,6 @@
     const expanded = state.expanded.has(torrent.infoHash)
     const files = torrentFilesFor(torrent)
     const filesByIndex = new Map(files.map((file) => [file.index, file]))
-    const fullLoaded = Boolean(state.fullTorrentFiles.get(torrent.infoHash))
     const totalFiles = Number.isFinite(torrent.filesTotal) ? torrent.filesTotal : files.length
 
     // Torrent metadata and file indices stay fixed for the session.
@@ -2231,8 +2525,58 @@
     const playingIndex = state.activeStream && !state.activeStream.local &&
       state.activeStream.infoHash === torrent.infoHash ? state.activeStream.fileIndex : null
     const ordered = playingIndex == null ? order : [playingIndex, ...order.filter((index) => index !== playingIndex)]
-    const visibleFiles = (expanded ? ordered : ordered.slice(0, FILE_PREVIEW_LIMIT))
+    const query = torrentFileQuery(torrent.infoHash).trim()
+    const matching = query
+      ? ordered.filter((index) => {
+          const file = filesByIndex.get(index)
+          return file && torrentFileMatches(file, query)
+        })
+      : ordered
+    const visibleFiles = (query || expanded ? matching : matching.slice(0, FILE_PREVIEW_LIMIT))
       .map((index) => filesByIndex.get(index)).filter(Boolean)
+    const rows = visibleFiles.map((file) => renderFileRow(torrent, file, { selectedSet, savedSet, paused, failed })).join('')
+    const hiddenCount = query ? matching.length - visibleFiles.length : totalFiles - visibleFiles.length
+    let moreButton = ''
+    if (!query && totalFiles > FILE_PREVIEW_LIMIT) {
+      const label = expanded ? 'Show fewer files' : `Show ${hiddenCount} more ${hiddenCount === 1 ? 'file' : 'files'}`
+      moreButton = `<button class="show-more" type="button" data-action="toggle-files" data-hash="${esc(torrent.infoHash)}">${icon('chevron-down')}${esc(label)}</button>`
+    }
+    const empty = query && matching.length === 0
+      ? `<div class="file-empty">No files match "${esc(query)}". <button class="btn btn-quiet btn-sm" type="button" data-action="clear-file-filter" data-hash="${esc(torrent.infoHash)}">Clear filter</button></div>`
+      : ''
+    return `${rows}${empty}${moreButton}`
+  }
+
+  function updateTorrentFileFilter (hash, query) {
+    const torrent = findTorrent(hash)
+    if (!torrent) return
+    const value = String(query || '')
+    if (value.trim()) state.fileQueries.set(hash, value)
+    else state.fileQueries.delete(hash)
+    const card = els.torrentList.querySelector(`[data-torrent="${CSS.escape(hash)}"]`)
+    const list = card?.querySelector('[data-file-list]')
+    if (list) setHtmlIfChanged(list, renderTorrentFileList(torrent))
+    const search = card?.querySelector('[data-file-search]')
+    if (search) {
+      if (search.value !== value) search.value = value
+      search.closest('.file-search')?.classList.toggle('has-query', Boolean(value.trim()))
+    }
+    if (value.trim() && torrent.filesTruncated && !state.fullTorrentFiles.has(hash) && !state.pending.has(`files:${hash}`)) {
+      loadTorrentFiles(hash).then(() => {
+        if ((state.fileQueries.get(hash) || '') === value) updateTorrentFileFilter(hash, value)
+      })
+    }
+  }
+
+  function renderReadyCard (torrent) {
+    const download = torrent.download
+    const selectedSet = new Set(download?.fileIndices || [])
+    const savedSet = new Set(state.snapshot.library.filter((entry) => entry.infoHash === torrent.infoHash).map((entry) => entry.fileIndex))
+    const paused = download?.status === 'paused'
+    const failed = download?.status === 'error'
+    const files = torrentFilesFor(torrent)
+    const fullLoaded = Boolean(state.fullTorrentFiles.get(torrent.infoHash))
+    const totalFiles = Number.isFinite(torrent.filesTotal) ? torrent.filesTotal : files.length
 
     const videoCount = files.filter((file) => file.isVideo).length
     const metaParts = [plural(totalFiles, 'file'), formatBytes(torrent.totalLength)]
@@ -2252,21 +2596,21 @@
       : Math.max(0, totalFiles - new Set([...selectedSet, ...savedSet]).size)
     const canDownloadAll = missingCount > 0 && !paused && !failed
 
-    const rows = visibleFiles.map((file) => renderFileRow(torrent, file, { selectedSet, savedSet, paused, failed })).join('')
-    const hiddenCount = totalFiles - visibleFiles.length
-    let moreButton = ''
-    if (totalFiles > FILE_PREVIEW_LIMIT) {
-      const label = expanded ? 'Show fewer files' : `Show ${hiddenCount} more ${hiddenCount === 1 ? 'file' : 'files'}`
-      moreButton = `<button class="show-more" type="button" data-action="toggle-files" data-hash="${esc(torrent.infoHash)}">${icon('chevron-down')}${esc(label)}</button>`
-    }
-
     const downloadAllPending = state.pending.has(`download-all:${torrent.infoHash}`)
     const downloadAllButton = canDownloadAll
       ? `<button class="btn btn-secondary btn-sm" type="button" data-action="download-all" data-hash="${esc(torrent.infoHash)}" ${downloadAllPending ? 'disabled' : ''}>${icon('download')}${downloadAllPending ? 'Starting…' : 'Download all'}</button>`
       : ''
 
+    const query = torrentFileQuery(torrent.infoHash)
+    const fileSearch = totalFiles > 8 || query.trim()
+      ? `<div class="file-search${query.trim() ? ' has-query' : ''}">
+          <span class="file-search-icon" aria-hidden="true">${icon('search')}</span>
+          <input class="file-search-input" type="search" value="${esc(query)}" placeholder="Filter files…" aria-label="Filter files in ${esc(torrent.name)}" data-file-search="${esc(torrent.infoHash)}" autocomplete="off" spellcheck="false">
+          <button class="icon-btn file-search-clear" type="button" data-action="clear-file-filter" data-hash="${esc(torrent.infoHash)}" title="Clear file filter" aria-label="Clear file filter">${icon('x')}</button>
+        </div>`
+      : ''
     const fileSection = files.length > 0
-      ? `<div class="file-list">${rows}${moreButton}</div>`
+      ? `${fileSearch}<div class="file-list" data-file-list="${esc(torrent.infoHash)}">${renderTorrentFileList(torrent)}</div>`
       : ''
 
     return `
@@ -2282,6 +2626,7 @@
           </div>
           <div class="torrent-head-actions">
             ${downloadAllButton}
+            ${torrentDetailsButton(torrent)}
             ${removeTorrentButton(torrent)}
           </div>
         </div>
@@ -2488,11 +2833,14 @@
     return JSON.stringify({
       view: state.libraryView,
       expanded: [...state.expandedSeries],
+      matching: [...state.matching],
+      matchingAll: state.matchingAll,
       library: snapshot.library.map((entry) => [
         entry.id, entry.infoHash, entry.fileIndex, entry.title, entry.entityTitle,
         entry.fileName, entry.size, entry.mediaType, entry.entityType, entry.entityId,
         entry.season, entry.episode, entry.addedAt, entry.progress, entry.duration,
-        entry.lastPlayedAt, entry.posterUrl, entry.url, entry.canPlay, entry.exists
+        entry.lastPlayedAt, entry.posterUrl, entry.thumbUrl, entry.url, entry.canPlay, entry.exists,
+        entry.source
       ]),
       downloads: downloads.map((torrent) => [
         torrent.infoHash, torrent.name, torrent.status, torrent.error, torrent.ready,
@@ -2516,6 +2864,12 @@
 
     if (els.libraryToolbar) els.libraryToolbar.classList.toggle('hidden', library.length === 0)
     syncLibraryToolbar()
+    const unmatchedCount = library.filter((entry) => !entry.entityId).length
+    if (els.matchAllLibrary) {
+      els.matchAllLibrary.classList.toggle('hidden', unmatchedCount === 0)
+      els.matchAllLibrary.disabled = state.matchingAll || unmatchedCount === 0
+      els.matchAllLibrary.innerHTML = `${icon(state.matchingAll ? 'retry' : 'sparkles')}${state.matchingAll ? 'Matching…' : `Match all${unmatchedCount ? ` (${unmatchedCount})` : ''}`}`
+    }
 
     let html = ''
 
@@ -2532,11 +2886,18 @@
     }
 
     if (downloads.length > 0) {
+      const activeDownloads = downloads.filter((torrent) => torrent.ready && (torrent.download.status === 'downloading' || torrent.download.status === 'queued'))
+      const pausedDownloads = downloads.filter((torrent) => torrent.ready && torrent.download.status === 'paused')
+      const downloadControls = [
+        activeDownloads.length > 0 ? `<button class="btn btn-secondary btn-sm" type="button" data-action="pause-all-downloads">${icon('pause')}Pause all</button>` : '',
+        pausedDownloads.length > 0 ? `<button class="btn btn-primary btn-sm" type="button" data-action="resume-all-downloads">${icon('play')}Resume all</button>` : ''
+      ].join('')
       html += `
         <section class="library-section">
           <div class="section-head">
             <h2>Downloading</h2>
             <span class="section-meta">${esc(plural(downloads.length, 'download'))}</span>
+            <div class="section-actions">${downloadControls}</div>
           </div>
           <div class="library-downloads">${downloads.map(renderLibraryDownloadCard).join('')}</div>
         </section>`
@@ -2589,8 +2950,9 @@
     const percent = duration > 0 ? Math.round(clamp01(resume / duration) * 100) : 0
     const remaining = duration > 0 ? `${formatDuration(Math.max(0, duration - resume))} left` : 'In progress'
     const title = entry.title || entry.fileName
-    const poster = entry.posterUrl
-      ? `<img class="continue-poster" data-poster src="${esc(entry.posterUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+    const posterUrl = entry.posterUrl || entry.thumbUrl
+    const poster = posterUrl
+      ? `<img class="continue-poster" data-poster src="${esc(posterUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
       : icon(entry.mediaType === 'video' ? 'film' : 'file', 'continue-icon')
     const progressBar = duration > 0
       ? `<span class="continue-progress" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><span style="width: ${percent}%"></span></span>`
@@ -2731,7 +3093,7 @@
         group = {
           key,
           title: entry.entityTitle || (episode ? titleFromFileName(entry.fileName) : entry.title),
-          poster: entry.posterUrl || null,
+          poster: entry.posterUrl || entry.thumbUrl || null,
           isSeries: entry.entityType === 'series' || Boolean(episode),
           entries: [],
           addedAt: entry.addedAt
@@ -2741,6 +3103,7 @@
 
       if (entry.entityTitle) group.title = entry.entityTitle
       if (entry.posterUrl) group.poster = entry.posterUrl
+      else if (!group.poster && entry.thumbUrl) group.poster = entry.thumbUrl
       if (entry.entityType === 'series') group.isSeries = true
       group.entries.push({ ...entry, season: episode?.season ?? null, episode: episode?.episode ?? null })
       if (new Date(entry.addedAt) > new Date(group.addedAt)) group.addedAt = entry.addedAt
@@ -2765,6 +3128,8 @@
   function renderSeriesCard (group) {
     const expanded = state.expandedSeries.has(group.key)
     const totalSize = group.entries.reduce((sum, entry) => sum + (entry.size || 0), 0)
+    const unmatchedEntry = group.entries.find((entry) => !entry.entityId)
+    const matchEntry = unmatchedEntry || group.entries[0]
 
     return `
       <article class="library-card library-series" style="--hue: ${hueOf(group.key)}" data-series="${esc(group.key)}">
@@ -2776,10 +3141,26 @@
         </button>
         <div class="library-info">
           <div class="library-title" title="${esc(group.title)}">${esc(group.title)}</div>
-          <div class="library-meta"><span>${esc(plural(group.entries.length, 'episode'))}</span><span>${esc(formatBytes(totalSize))}</span></div>
+          <div class="library-meta"><span>${esc(plural(group.entries.length, 'episode'))}</span><span>${esc(formatBytes(totalSize))}</span>${renderMatchLink(unmatchedEntry)}</div>
         </div>
+        ${matchEntry ? `<div class="library-actions">${renderMatchIconButton(matchEntry)}</div>` : ''}
         <div class="series-episodes${expanded ? '' : ' hidden'}">${group.entries.map(renderSeriesEpisode).join('')}</div>
       </article>`
+  }
+
+  function renderMatchIconButton (entry) {
+    if (!entry) return ''
+    const busy = state.matching.has(entry.id) || state.matchingAll
+    if (entry.entityId) {
+      return `<button class="icon-btn match-btn" type="button" data-action="open-metadata-match" data-id="${esc(entry.id)}" title="Fix match" aria-label="Fix match for ${esc(entry.title)}"${busy ? ' disabled' : ''}>${icon('search')}</button>`
+    }
+    return `<button class="icon-btn match-btn${busy ? ' is-busy' : ''}" type="button" data-action="match-library" data-id="${esc(entry.id)}" title="Match metadata" aria-label="Match metadata for ${esc(entry.title)}"${busy ? ' disabled' : ''}>${icon(busy ? 'retry' : 'sparkles')}</button>`
+  }
+
+  function renderMatchLink (entry) {
+    if (!entry || entry.entityId) return ''
+    const busy = state.matching.has(entry.id) || state.matchingAll
+    return `<button class="match-link${busy ? ' is-busy' : ''}" type="button" data-action="match-library" data-id="${esc(entry.id)}"${busy ? ' disabled' : ''}>${icon(busy ? 'retry' : 'sparkles')}${busy ? 'Matching…' : 'Match'}</button>`
   }
 
   function renderSeriesEpisode (entry) {
@@ -2796,6 +3177,7 @@
           ${playable
             ? `<button class="btn btn-quiet btn-sm" type="button" data-action="play-local" data-id="${esc(entry.id)}">${icon('play')}Play</button>`
             : '<span class="saved-state">No playable format</span>'}
+          ${renderMatchIconButton(entry)}
           <button class="icon-btn" type="button" data-action="show-in-folder" data-id="${esc(entry.id)}" title="Show in folder" aria-label="Show ${esc(entry.title)} in folder">${icon('folder')}</button>
           <button class="icon-btn danger-hover" type="button" data-action="ask-delete-library" data-id="${esc(entry.id)}" title="Delete episode" aria-label="Delete ${esc(entry.title)}">${icon('trash')}</button>
         </div>
@@ -2805,8 +3187,9 @@
   function renderLibraryCard (entry) {
     const playable = Boolean(entry.canPlay && entry.url)
     const coverIcon = entry.mediaType === 'video' ? 'film' : 'file'
-    const poster = entry.posterUrl
-      ? `<img class="library-poster" data-poster src="${esc(entry.posterUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+    const posterUrl = entry.posterUrl || entry.thumbUrl
+    const poster = posterUrl
+      ? `<img class="library-poster" data-poster src="${esc(posterUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
       : ''
     const coverContent = `${icon(coverIcon, 'cover-icon')}${poster}<span class="format-badge">${esc(extOf(entry.fileName) || 'FILE')}</span>${playable ? `<span class="cover-play">${icon('play')}Play</span>` : ''}`
     const cover = playable
@@ -2818,9 +3201,10 @@
         ${cover}
         <div class="library-info">
           <div class="library-title" title="${esc(entry.fileName)}">${esc(entry.title)}</div>
-          <div class="library-meta"><span>${esc(formatBytes(entry.size))}</span><span>${esc(formatDate(entry.addedAt))}</span></div>
+          <div class="library-meta"><span>${esc(formatBytes(entry.size))}</span><span>${esc(formatDate(entry.addedAt))}</span>${renderMatchLink(entry)}</div>
         </div>
         <div class="library-actions">
+          ${renderMatchIconButton(entry)}
           <button class="icon-btn" type="button" data-action="show-in-folder" data-id="${esc(entry.id)}" title="Show in folder" aria-label="Show ${esc(entry.title)} in folder">${icon('folder')}</button>
           <button class="icon-btn library-del" type="button" data-action="ask-delete-library" data-id="${esc(entry.id)}" title="Delete from Library" aria-label="Delete ${esc(entry.title)}">${icon('trash')}</button>
         </div>
@@ -2848,7 +3232,7 @@
       setView('watch')
       return
     }
-    state.localPlayback = { id: entry.id, restart, audios: [], audioIndex: 0 }
+    state.localPlayback = { id: entry.id, restart, audios: [], audioIndex: 0, mediaInfo: null }
     setView('watch')
   }
 
@@ -2960,6 +3344,8 @@
       playback.duration = info?.duration || entry.duration || null
       playback.audios = Array.isArray(info?.audios) ? info.audios : []
       playback.audioIndex = Number.isInteger(info?.audioIndex) ? info.audioIndex : 0
+      playback.mediaInfo = info || null
+      if (state.mediaInfo?.target === 'local') renderMediaInfoModal()
       const restart = Boolean(playback.restart)
       playback.restart = false
       const savedPosition = restart ? 0 : (Number.isFinite(info?.progress) ? info.progress : entry.progress)
@@ -3027,6 +3413,515 @@
     if (state.view === 'watch') setView('library')
   }
 
+  // ---------------------------------------------------------------- addons
+
+
+
+  function addonsAvailable () {
+    return typeof api?.listAddons === 'function'
+  }
+
+  function addonSettingsFor (id) {
+    const record = state.addons.active.get(id)
+    const item = state.addons.items.find((addon) => addon.id === id)
+    const schema = Array.isArray(item?.settings)
+      ? item.settings
+      : Array.isArray(record?.manifest?.settings)
+        ? record.manifest.settings
+        : []
+    const saved = state.settings.addonSettings?.[id]
+    const values = {}
+    for (const setting of schema) {
+      if (!setting || !setting.key) continue
+      const hasSaved = saved && typeof saved === 'object' && Object.prototype.hasOwnProperty.call(saved, setting.key)
+      const value = hasSaved ? saved[setting.key] : setting.default
+      if (value !== undefined) values[setting.key] = value
+    }
+    if (saved && typeof saved === 'object') {
+      for (const [key, value] of Object.entries(saved)) {
+        if (!(key in values)) values[key] = value
+      }
+    }
+    return values
+  }
+
+  function addonSettingsSummary (item) {
+    const schema = Array.isArray(item?.settings) ? item.settings : []
+    if (!schema.length) return ''
+    const values = addonSettingsFor(item.id)
+    const parts = []
+    for (const setting of schema) {
+      if (!setting || !setting.key) continue
+      const value = values[setting.key]
+      if (setting.type === 'select') {
+        const option = (setting.options || []).find((candidate) => String(candidate.value) === String(value))
+        if (option) parts.push(`${setting.label}: ${option.label}`)
+      } else if (setting.type === 'toggle' && value) {
+        parts.push(`${setting.label}: On`)
+      }
+    }
+    return parts.join(' · ')
+  }
+
+  function openAddonSettingsModal (item) {
+    const schema = Array.isArray(item?.settings) ? item.settings : []
+    if (!schema.length) return
+    const values = addonSettingsFor(item.id)
+    const fields = schema.map((setting) => {
+      if (!setting || !setting.key) return ''
+      const id = `addon-setting-${item.id}-${setting.key}`
+      const value = values[setting.key]
+      const description = setting.description ? `<span class="settings-detail">${esc(setting.description)}</span>` : ''
+      if (setting.type === 'toggle') {
+        return `
+          <label class="addon-setting-row" for="${esc(id)}">
+            <span class="addon-setting-copy"><strong>${esc(setting.label)}</strong>${description}</span>
+            <span class="switch">
+              <input id="${esc(id)}" type="checkbox" data-addon-setting="${esc(setting.key)}" ${value ? 'checked' : ''}>
+              <span class="switch-track" aria-hidden="true"></span>
+            </span>
+          </label>`
+      }
+      if (setting.type === 'select') {
+        const options = (setting.options || []).map((option) => `<option value="${esc(option.value)}" ${String(option.value) === String(value) ? 'selected' : ''}>${esc(option.label)}</option>`).join('')
+        return `
+          <label class="addon-setting-row" for="${esc(id)}">
+            <span class="addon-setting-copy"><strong>${esc(setting.label)}</strong>${description}</span>
+            <select class="settings-select" id="${esc(id)}" data-addon-setting="${esc(setting.key)}">${options}</select>
+          </label>`
+      }
+      return `
+        <label class="addon-setting-row" for="${esc(id)}">
+          <span class="addon-setting-copy"><strong>${esc(setting.label)}</strong>${description}</span>
+          <input class="addon-setting-input" id="${esc(id)}" type="text" data-addon-setting="${esc(setting.key)}" value="${esc(String(value ?? ''))}">
+        </label>`
+    }).join('')
+    state.modal = {
+      title: `${item.name} settings`,
+      confirmLabel: 'Save',
+      busy: false,
+      onConfirm: async () => {
+        const next = {}
+        for (const input of els.modalRoot.querySelectorAll('[data-addon-setting]')) {
+          const key = input.dataset.addonSetting
+          const setting = schema.find((candidate) => candidate.key === key)
+          if (!setting) continue
+          next[key] = setting.type === 'toggle' ? Boolean(input.checked) : input.value
+        }
+        const addonSettings = { ...(state.settings.addonSettings || {}), [item.id]: next }
+        const result = await invoke('setAppSettings', { addonSettings })
+        state.settings.addonSettings = result?.addonSettings && typeof result.addonSettings === 'object' ? result.addonSettings : addonSettings
+        refreshSubtitleTranslation({ clearCache: true })
+        renderSettingsView()
+        showToast('Addon settings saved.', 'success')
+      }
+    }
+    els.modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal addon-settings-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-icon is-neutral">${icon('settings')}</div>
+          <h2 id="modal-title">${esc(item.name)} settings</h2>
+          <div class="addon-settings-form">${fields}</div>
+          <div class="modal-actions">
+            ${schema.some((setting) => setting.key === 'targetLanguage') ? '<button class="btn btn-quiet btn-sm modal-clear-cache" type="button" data-action="clear-translation-cache">Clear cache</button>' : ''}
+            <button class="btn btn-secondary" type="button" data-action="modal-cancel">Cancel</button>
+            <button class="btn btn-primary" type="button" data-action="modal-confirm">Save</button>
+          </div>
+        </div>
+      </div>`
+    requestAnimationFrame(() => {
+      els.modalRoot.querySelector('[data-action="modal-confirm"]')?.focus()
+    })
+  }
+
+  function autoTranslateEnabled () {
+    for (const record of state.addons.active.values()) {
+      if (!record.ready || !record.hooks.has('subtitle:transform')) continue
+      if (addonSettingsFor(record.id).autoTranslate) return true
+    }
+    return false
+  }
+
+  function activeTranslationTargetLanguage () {
+    for (const record of state.addons.active.values()) {
+      if (!record.ready || !record.hooks.has('subtitle:transform')) continue
+      const target = addonSettingsFor(record.id).targetLanguage
+      if (typeof target === 'string' && target) return target
+    }
+    return ''
+  }
+
+  const TRANSLATION_CACHE_PREFIX = 'streami-translation-cache:'
+  const TRANSLATION_CACHE_LIMIT = 2000
+
+  function translationCacheKey (addonId, sourceLanguage, targetLanguage, version = '') {
+    return `${TRANSLATION_CACHE_PREFIX}${addonId}${version ? `@${version}` : ''}:${sourceLanguage || 'auto'}:${targetLanguage || 'my'}`
+  }
+
+  function loadTranslationCache (key) {
+    try {
+      const raw = localStorage.getItem(key)
+      if (!raw) return {}
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+
+  function saveTranslationCache (key, cache) {
+    try {
+      const entries = Object.entries(cache)
+      if (entries.length > TRANSLATION_CACHE_LIMIT) {
+        localStorage.setItem(key, JSON.stringify(Object.fromEntries(entries.slice(-TRANSLATION_CACHE_LIMIT))))
+      } else {
+        localStorage.setItem(key, JSON.stringify(cache))
+      }
+    } catch {}
+  }
+
+  async function loadAddons () {
+    const addons = state.addons
+    if (!addonsAvailable()) {
+      addons.items = []
+      addons.loaded = true
+      addons.loading = false
+      addons.error = null
+      return
+    }
+    addons.loading = true
+    addons.error = null
+    renderSettingsView()
+    try {
+      const items = await invoke('listAddons')
+      addons.items = Array.isArray(items) ? items : []
+      addons.loaded = true
+      await syncActiveAddons()
+    } catch (error) {
+      addons.error = error?.message || 'Could not load addons.'
+    } finally {
+      addons.loading = false
+      renderSettingsView()
+    }
+  }
+
+  async function syncActiveAddons () {
+    const addons = state.addons
+    if (addons.syncing) return addons.syncing
+    addons.syncing = (async () => {
+      let changed = false
+      const wanted = new Map()
+      for (const item of addons.items) {
+        if (item.enabled) wanted.set(item.id, item)
+      }
+      for (const [id, record] of [...addons.active]) {
+        if (!wanted.has(id)) {
+          try { record.cleanup?.() } catch {}
+          addons.active.delete(id)
+          changed = true
+        }
+      }
+      for (const [id, item] of wanted) {
+        if (addons.active.has(id)) continue
+        try {
+          const record = await createAddonFrame(item)
+          if (!wanted.has(id)) {
+            record.cleanup?.()
+            continue
+          }
+          addons.active.set(id, record)
+          changed = true
+        } catch (error) {
+          console.warn('[streami] addon failed to load', id, error)
+          showToast(`${item.name || id}: ${error?.message || 'Addon failed to load.'}`, 'error')
+        }
+      }
+      if (changed) refreshSubtitleTranslation()
+    })().finally(() => {
+      addons.syncing = null
+    })
+    return addons.syncing
+  }
+
+  async function createAddonFrame (item) {
+    const pkg = await invoke('readAddon', item.id)
+    const mediaBase = state.snapshot?.app?.mediaBase
+    if (!mediaBase) throw new Error('The addon host is not ready.')
+    const iframe = document.createElement('iframe')
+    iframe.className = 'addon-frame'
+    iframe.setAttribute('sandbox', 'allow-scripts')
+    iframe.setAttribute('aria-hidden', 'true')
+    iframe.setAttribute('tabindex', '-1')
+    iframe.src = `${mediaBase}/addon/${encodeURIComponent(item.id)}/bootstrap.html`
+    const record = {
+      id: item.id,
+      name: item.name || pkg.name || item.id,
+      iframe,
+      ready: false,
+      hooks: new Set(Array.isArray(pkg.hooks) ? pkg.hooks : []),
+      manifest: pkg,
+      pending: new Map(),
+      nextId: 1,
+      cleanup: null
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let timer = null
+      const cleanup = () => {
+        if (timer) clearTimeout(timer)
+        window.removeEventListener('message', onMessage)
+        if (record.cleanup) {
+          const fn = record.cleanup
+          record.cleanup = null
+          fn()
+        }
+      }
+      const fail = (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      }
+      const succeed = () => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(record)
+      }
+      const onMessage = (event) => {
+        if (event.source !== iframe.contentWindow) return
+        const msg = event.data
+        if (!msg || typeof msg !== 'object') return
+        if (msg.type === 'ready') {
+          record.ready = true
+          succeed()
+        } else if (msg.type === 'init-error') {
+          fail(new Error(msg.message || 'Addon failed to start.'))
+        } else if (msg.type === 'result' || msg.type === 'error') {
+          const pending = record.pending.get(msg.requestId)
+          if (!pending) return
+          record.pending.delete(msg.requestId)
+          if (msg.type === 'error') pending.reject(new Error(msg.message || 'Addon failed.'))
+          else pending.resolve(msg.cues)
+        } else if (msg.type === 'fetch') {
+          handleAddonFetch(record, msg).catch((error) => {
+            if (iframe.contentWindow) {
+              iframe.contentWindow.postMessage({
+                type: 'fetch-result',
+                requestId: msg.requestId,
+                ok: false,
+                error: error?.message || String(error)
+              }, '*')
+            }
+          })
+        }
+      }
+      window.addEventListener('message', onMessage)
+      record.cleanup = () => {
+        window.removeEventListener('message', onMessage)
+        for (const pending of record.pending.values()) pending.reject(new Error('Addon stopped.'))
+        record.pending.clear()
+        iframe.remove()
+      }
+      timer = setTimeout(() => fail(new Error(`Addon ${record.name} did not start.`)), 10000)
+      document.body.appendChild(iframe)
+    })
+  }
+
+  async function handleAddonFetch (record, msg) {
+    const options = msg.options || {}
+    try {
+      const result = await invoke('addonFetch', record.id, msg.url, options.method || 'GET', options.headers || {}, options.body == null ? null : String(options.body))
+      record.iframe.contentWindow?.postMessage({
+        type: 'fetch-result',
+        requestId: msg.requestId,
+        ok: true,
+        status: Number(result?.status) || 0,
+        body: typeof result?.body === 'string' ? result.body : ''
+      }, '*')
+    } catch (error) {
+      record.iframe.contentWindow?.postMessage({
+        type: 'fetch-result',
+        requestId: msg.requestId,
+        ok: false,
+        error: error?.message || 'Addon request failed.'
+      }, '*')
+    }
+  }
+
+  function hasSubtitleTransformAddon () {
+    for (const record of state.addons.active.values()) {
+      if (record.ready && record.hooks.has('subtitle:transform')) return true
+    }
+    return false
+  }
+
+  function sendAddonTransform (record, cues, context) {
+    return new Promise((resolve, reject) => {
+      const requestId = record.nextId++
+      const timer = setTimeout(() => {
+        record.pending.delete(requestId)
+        reject(new Error('The addon took too long to answer.'))
+      }, 30000)
+      record.pending.set(requestId, {
+        resolve: (value) => {
+          clearTimeout(timer)
+          resolve(value)
+        },
+        reject: (error) => {
+          clearTimeout(timer)
+          reject(error)
+        }
+      })
+      record.iframe.contentWindow.postMessage({ type: 'transform', requestId, cues, context: context || {} }, '*')
+    })
+  }
+
+  async function runSubtitleTransform (cues, context) {
+    const records = Array.from(state.addons.active.values()).filter((record) => record.ready && record.hooks.has('subtitle:transform'))
+    if (!records.length || !cues.length) return cues
+    let current = cues
+    for (const record of records) {
+      const settings = addonSettingsFor(record.id)
+      const targetLanguage = typeof settings.targetLanguage === 'string' && settings.targetLanguage ? settings.targetLanguage : ''
+      const sourceLanguage = typeof settings.sourceLanguage === 'string' && settings.sourceLanguage
+        ? settings.sourceLanguage
+        : (context?.sourceLanguage || 'auto')
+      const cacheKey = targetLanguage
+        ? translationCacheKey(record.id, sourceLanguage, targetLanguage, record.manifest?.version || '')
+        : ''
+      const cache = cacheKey ? loadTranslationCache(cacheKey) : null
+      const cached = new Map()
+      let payload = current
+      if (cache) {
+        payload = []
+        for (const cue of current) {
+          const text = String(cue.text || '').trim()
+          if (text && typeof cache[text] === 'string' && cache[text]) {
+            cached.set(cue.index, cache[text])
+          } else {
+            payload.push(cue)
+          }
+        }
+      }
+      let transformed = []
+      if (payload.length) {
+        const result = await sendAddonTransform(record, payload, {
+          ...context,
+          sourceLanguage,
+          targetLanguage: targetLanguage || context?.targetLanguage || null,
+          settings
+        })
+        if (Array.isArray(result)) transformed = result
+      }
+      const byIndex = new Map()
+      for (const item of transformed) {
+        if (item && typeof item.index === 'number') byIndex.set(item.index, item)
+      }
+      if (cache && transformed.length) {
+        for (const item of transformed) {
+          if (!item || typeof item.index !== 'number') continue
+          const original = current.find((cue) => cue.index === item.index)
+          const sourceText = original ? String(original.text || '').trim() : ''
+          if (sourceText && typeof item.text === 'string' && item.text.trim()) {
+            cache[sourceText] = item.text
+          }
+        }
+        saveTranslationCache(cacheKey, cache)
+      }
+      current = current.map((cue) => {
+        if (cached.has(cue.index)) return { ...cue, text: cached.get(cue.index) }
+        const item = byIndex.get(cue.index)
+        return item ? { ...cue, text: item.text } : cue
+      })
+    }
+    return current
+  }
+
+  function refreshSubtitleTranslation ({ clearCache = false } = {}) {
+    for (const key of ['stream', 'local']) {
+      const entry = state.subtitles[key]
+      if (!entry) continue
+      if (clearCache) {
+        for (const cue of entry.cues) delete cue.translated
+      }
+      renderSubtitleBar(key)
+      if (!entry.cues.length) continue
+      entry.translationGeneration = (entry.translationGeneration || 0) + 1
+      entry.translationRequested = new Set()
+      entry.translationInFlight = false
+      entry.translationFailedAt = 0
+      entry.translationErrorShown = false
+      updateSubtitleOverlay(key)
+    }
+  }
+
+  function requestSubtitleTranslations (key) {
+    const entry = state.subtitles[key]
+    if (!entry || !entry.cues.length || !entry.translate || !hasSubtitleTransformAddon()) return
+    if (entry.translationInFlight) return
+    if (Date.now() - (entry.translationFailedAt || 0) < 5000) return
+    const video = subtitleVideo(key)
+    const time = Math.max(0, (video?.currentTime || 0) - subtitleSync(key))
+    let startIndex = entry.cues.findIndex((cue) => cue.start <= time && time <= cue.end)
+    if (startIndex < 0) startIndex = entry.cues.findIndex((cue) => cue.start > time)
+    if (startIndex < 0) return
+    const batch = []
+    let chars = 0
+    for (let index = startIndex; index < entry.cues.length && batch.length < 24; index++) {
+      const cue = entry.cues[index]
+      if (cue.start > time + 60) break
+      if (cue.translated) continue
+      if (entry.translationRequested.has(index)) continue
+      const text = cue.text || ''
+      if (!text.trim()) continue
+      if (batch.length && chars + text.length > 3500) break
+      batch.push({ index, start: cue.start, end: cue.end, text })
+      chars += text.length
+    }
+    if (!batch.length) return
+    for (const cue of batch) entry.translationRequested.add(cue.index)
+    entry.translationInFlight = true
+    const generation = entry.translationGeneration
+    const context = {
+      sourceLanguage: entry.activeLanguage || null,
+      targetLanguage: null,
+      mediaTitle: state.activeStream?.title || state.activeStream?.name || state.localPlayback?.title || ''
+    }
+    runSubtitleTransform(batch, context).then((result) => {
+      if (entry.translationGeneration !== generation) return
+      let changed = false
+      if (Array.isArray(result)) {
+        for (const item of result) {
+          if (!item || typeof item.index !== 'number') continue
+          const cue = entry.cues[item.index]
+          if (!cue) continue
+          if (typeof item.text === 'string' && item.text.trim()) {
+            cue.translated = item.text
+            changed = true
+          }
+        }
+      }
+      for (const cue of batch) entry.translationRequested.delete(cue.index)
+      entry.translationInFlight = false
+      if (changed) {
+        updateSubtitleExportButton(key)
+        updateSubtitleOverlay(key)
+      } else {
+        entry.translationFailedAt = Date.now()
+      }
+    }).catch((error) => {
+      if (entry.translationGeneration !== generation) return
+      for (const cue of batch) entry.translationRequested.delete(cue.index)
+      entry.translationInFlight = false
+      entry.translationFailedAt = Date.now()
+      if (!entry.translationErrorShown) {
+        entry.translationErrorShown = true
+        showToast(error?.message || 'Subtitle translation failed.', 'error')
+      }
+    })
+  }
+
   // -------------------------------------------------------------- subtitles
 
   function subtitleVideo (key) {
@@ -3062,6 +3957,7 @@
     }
 
     if (!androidPlayerAvailable()) {
+      options.push('<option value="__search__">Search online subtitles…</option>')
       options.push('<option value="__open__">Open subtitle file…</option>')
     }
 
@@ -3072,12 +3968,117 @@
 
     const save = key === 'stream' ? els.streamSubtitleSave : els.localSubtitleSave
     if (save) save.disabled = !entry.activeVtt
+    const translate = key === 'stream' ? els.streamSubtitleTranslate : els.localSubtitleTranslate
+    if (translate) {
+      const available = hasSubtitleTransformAddon()
+      translate.classList.toggle('hidden', !available)
+      translate.disabled = !(available && entry.activeVtt)
+      translate.classList.toggle('is-active', Boolean(entry.translate))
+      translate.setAttribute('aria-pressed', entry.translate ? 'true' : 'false')
+      const label = entry.translate ? 'Show original subtitles' : 'Translate subtitles'
+      translate.title = label
+      translate.setAttribute('aria-label', label)
+    }
+    updateSubtitleExportButton(key)
     if (key === 'stream' && els.streamDownloadSub) {
       els.streamDownloadSub.disabled = !(entry.activeVtt && entry.target)
       els.streamDownloadSub.title = entry.activeVtt
         ? 'Download the video and the selected subtitle'
         : 'Choose a subtitle to download it with the video'
     }
+  }
+
+  function updateSubtitleExportButton (key) {
+    const entry = state.subtitles[key]
+    const exportButton = key === 'stream' ? els.streamSubtitleExport : els.localSubtitleExport
+    if (!entry || !exportButton) return
+    const hasTranslated = entry.cues.some((cue) => Boolean(cue.translated))
+    const show = Boolean(entry.translate && hasTranslated)
+    exportButton.classList.toggle('hidden', !show)
+    exportButton.disabled = !show
+  }
+
+  function subtitleTimestamp (seconds, separator) {
+    const total = Math.max(0, Number(seconds) || 0)
+    const whole = Math.floor(total)
+    const ms = Math.min(999, Math.round((total - whole) * 1000))
+    const hours = Math.floor(whole / 3600)
+    const minutes = Math.floor((whole % 3600) / 60)
+    const secs = whole % 60
+    const pad = (value, length = 2) => String(value).padStart(length, '0')
+    return `${pad(hours)}:${pad(minutes)}:${pad(secs)}${separator}${pad(ms, 3)}`
+  }
+
+  function buildVtt (cues) {
+    const lines = ['WEBVTT', '']
+    let index = 1
+    for (const cue of cues) {
+      const text = String(cue.translated || cue.text || '').trim()
+      if (!text) continue
+      lines.push(String(index++))
+      lines.push(`${subtitleTimestamp(cue.start, '.')} --> ${subtitleTimestamp(cue.end, '.')}`)
+      lines.push(text)
+      lines.push('')
+    }
+    return lines.join('\n')
+  }
+
+  function buildSrt (cues) {
+    const lines = []
+    let index = 1
+    for (const cue of cues) {
+      const text = String(cue.translated || cue.text || '').trim()
+      if (!text) continue
+      lines.push(String(index++))
+      lines.push(`${subtitleTimestamp(cue.start, ',')} --> ${subtitleTimestamp(cue.end, ',')}`)
+      lines.push(text)
+      lines.push('')
+    }
+    return lines.join('\n')
+  }
+
+  async function exportTranslatedSubtitle (key, format) {
+    const entry = state.subtitles[key]
+    if (!entry) return
+    if (!entry.cues.some((cue) => Boolean(cue.translated))) {
+      showToast('Translate the subtitles first.', 'info')
+      return
+    }
+    const text = format === 'srt' ? buildSrt(entry.cues) : buildVtt(entry.cues)
+    const base = String(entry.activeLabel || 'subtitle').replace(/\.[^.]+$/, '')
+    const targetLanguage = activeTranslationTargetLanguage()
+    const suffix = targetLanguage ? `.${targetLanguage}` : '.translated'
+    try {
+      const result = await invoke('saveSubtitleFile', { name: `${base}${suffix}.${format}`, text })
+      if (result && !result.canceled) showToast('Translated subtitle saved.', 'success')
+    } catch (error) {
+      showToast(error.message, 'error')
+    }
+  }
+
+  function openExportModal (key) {
+    const entry = state.subtitles[key]
+    if (!entry || !entry.cues.some((cue) => Boolean(cue.translated))) {
+      showToast('Translate the subtitles first.', 'info')
+      return
+    }
+    state.modal = { title: 'Export translated subtitles', busy: false, onConfirm: async () => {} }
+    els.modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-icon is-neutral">${icon('download')}</div>
+          <h2 id="modal-title">Export translated subtitles</h2>
+          <p>Choose a format for the translated subtitle file.</p>
+          <div class="modal-actions">
+            <button class="btn btn-secondary" type="button" data-action="modal-cancel">Cancel</button>
+            <button class="btn btn-secondary" type="button" data-action="export-translated-format" data-target="${key}" data-format="srt">SRT</button>
+            <button class="btn btn-primary" type="button" data-action="export-translated-format" data-target="${key}" data-format="vtt">VTT</button>
+          </div>
+        </div>
+      </div>`
+    requestAnimationFrame(() => {
+      els.modalRoot.querySelector('[data-action="export-translated-format"][data-format="vtt"]')?.focus()
+    })
   }
 
   function clearSubtitleTrack (key) {
@@ -3093,6 +4094,12 @@
     entry.activeLabel = ''
     entry.activeLanguage = null
     entry.nativeText = ''
+    entry.translate = false
+    entry.translationGeneration = (entry.translationGeneration || 0) + 1
+    entry.translationRequested = new Set()
+    entry.translationInFlight = false
+    entry.translationFailedAt = 0
+    entry.translationErrorShown = false
     if (androidPlayerActive(key)) api.androidPlayer.setSubtitleText('').catch(() => {})
     const overlay = subtitleOverlay(key)
     if (overlay) overlay.textContent = ''
@@ -3108,6 +4115,8 @@
     resetSubtitles(key)
     const entry = state.subtitles[key]
     entry.target = target
+    entry.hint = hint
+    entry.onlineHints = onlineHints
     entry.loading = true
     refreshSubtitleControls()
     renderSubtitleBar(key)
@@ -3207,7 +4216,13 @@
     const entry = state.subtitles[key]
     const target = entry.target
     if (!target) return
+    const generation = (entry.onlineGeneration || 0) + 1
+    entry.onlineGeneration = generation
     entry.onlineLoading = true
+    entry.onlineError = null
+    entry.online = []
+    entry.onlineDefaultId = null
+    entry.onlineLabel = ''
     renderSubtitleBar(key)
     try {
       const result = await invoke('searchOnlineSubtitles', target, {
@@ -3215,20 +4230,214 @@
         preferredLanguage: preferredSubtitleLanguage(),
         ...onlineHints
       })
-      if (entry.target !== target) return
+      if (entry.target !== target || entry.onlineGeneration !== generation) return
       entry.online = Array.isArray(result?.tracks) ? result.tracks : []
       entry.onlineDefaultId = result?.defaultId || null
       entry.onlineLabel = result?.resolvedTitle || ''
+      if (entry.activeId && entry.activeId.startsWith('online:')) {
+        clearSubtitleTrack(key)
+        entry.activeId = null
+        entry.autoTried = false
+      }
     } catch (error) {
-      if (entry.target !== target) return
+      if (entry.target !== target || entry.onlineGeneration !== generation) return
       entry.onlineError = error.message
     } finally {
-      if (entry.target === target) {
+      if (entry.target === target && entry.onlineGeneration === generation) {
         entry.onlineLoading = false
         renderSubtitleBar(key)
-        maybeAutoSelectSubtitle(key)
+        await maybeAutoSelectSubtitle(key)
       }
     }
+  }
+
+  const SUBTITLE_SEARCH_HISTORY_KEY = 'streami-subtitle-search-history'
+  const SUBTITLE_SEARCH_HISTORY_LIMIT = 8
+
+  function subtitleSearchHistory () {
+    try {
+      const raw = JSON.parse(localSetting(SUBTITLE_SEARCH_HISTORY_KEY) || '[]')
+      if (!Array.isArray(raw)) return []
+      return raw
+        .filter((item) => item && typeof item.query === 'string' && item.query.trim())
+        .map((item) => ({
+          query: item.query.trim(),
+          language: typeof item.language === 'string' && item.language ? item.language : 'en'
+        }))
+        .slice(0, SUBTITLE_SEARCH_HISTORY_LIMIT)
+    } catch {
+      return []
+    }
+  }
+
+  function saveSubtitleSearchHistory (query, language) {
+    const normalized = String(query || '').trim()
+    if (!normalized) return subtitleSearchHistory()
+    const entry = { query: normalized, language: language || preferredSubtitleLanguage() }
+    const next = [
+      entry,
+      ...subtitleSearchHistory().filter((item) =>
+        item.query.toLowerCase() !== normalized.toLowerCase() || item.language !== entry.language)
+    ].slice(0, SUBTITLE_SEARCH_HISTORY_LIMIT)
+    setLocalSetting(SUBTITLE_SEARCH_HISTORY_KEY, JSON.stringify(next))
+    return next
+  }
+
+  function renderSubtitleSearchModal () {
+    const search = state.subtitleSearch
+    if (!search) return
+    const entry = state.subtitles[search.key]
+    const activeId = entry?.activeId || null
+    const options = SUBTITLE_LANGUAGES.map(([value, label]) => `<option value="${esc(value)}"${value === search.language ? ' selected' : ''}>${esc(label)}</option>`).join('')
+    const error = search.error ? `<div class="metadata-match-note is-error">${esc(search.error)}</div>` : ''
+    const history = Array.isArray(search.history) ? search.history : []
+    const historyMarkup = history.length
+      ? `<div class="subtitle-search-history">
+          <div class="subtitle-search-history-head">
+            <span>Recent searches</span>
+            <button class="btn btn-quiet btn-sm" type="button" data-action="clear-subtitle-search-history"${search.busy ? ' disabled' : ''}>Clear</button>
+          </div>
+          <div class="subtitle-search-history-list">
+            ${history.map((item) => {
+              const languageLabel = SUBTITLE_LANGUAGES.find(([value]) => value === item.language)?.[1] || item.language
+              return `<button class="subtitle-search-chip" type="button" data-action="use-subtitle-search" data-query="${esc(item.query)}" data-language="${esc(item.language)}" title="${esc(`${item.query} · ${languageLabel}`)}" aria-label="${esc(`Search ${item.query} in ${languageLabel}`)}"${search.busy ? ' disabled' : ''}><span>${esc(item.query)}</span><small>${esc(languageLabel)}</small></button>`
+            }).join('')}
+          </div>
+        </div>`
+      : ''
+    const results = Array.isArray(search.results) ? search.results : []
+    const resultsMarkup = results.length
+      ? `<div class="subtitle-results">
+          <div class="subtitle-results-head">
+            <span>${esc(plural(results.length, 'result'))}${search.resolvedTitle ? ` for ${esc(search.resolvedTitle)}` : ''}</span>
+          </div>
+          <div class="subtitle-results-list">
+            ${results.map((track, index) => {
+              const language = SUBTITLE_LANGUAGES.find(([value]) => value === track.language)?.[1] || (track.language ? String(track.language).toUpperCase() : 'Unknown')
+              const fileName = track.fileName || track.label || 'Subtitle'
+              const releaseGroup = track.releaseGroup || ''
+              const score = track.score != null && Number.isFinite(Number(track.score)) ? Number(track.score) : null
+              const active = activeId === track.id
+              const best = search.defaultId === track.id
+              return `<button class="subtitle-result${active ? ' is-active' : ''}${best ? ' is-best' : ''}" type="button" data-action="choose-subtitle-result" data-index="${index}"${search.busy ? ' disabled' : ''}>
+                <span class="subtitle-result-copy">
+                  <span class="subtitle-result-name">${esc(fileName)}</span>
+                  <span class="subtitle-result-meta">
+                    <span class="subtitle-result-language">${esc(language)}</span>
+                    ${releaseGroup ? `<span>${esc(releaseGroup)}</span>` : ''}
+                    ${score != null ? `<span>Score ${esc(score)}</span>` : ''}
+                  </span>
+                </span>
+                <span class="subtitle-result-badges">
+                  ${best ? '<span class="subtitle-result-badge is-best">Best match</span>' : ''}
+                  ${active ? '<span class="subtitle-result-badge is-active">Active</span>' : ''}
+                </span>
+              </button>`
+            }).join('')}
+          </div>
+        </div>`
+      : ''
+    const emptyMarkup = search.searched && !search.busy && !search.error && !results.length
+      ? '<div class="subtitle-search-empty">No online subtitles found for that search.</div>'
+      : ''
+    els.modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal subtitle-search-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-icon is-neutral">${icon('subtitles')}</div>
+          <h2 id="modal-title">Search subtitles</h2>
+          <p class="metadata-match-file">${esc(search.hint || '')}</p>
+          <div class="addon-settings-form">
+            <label class="addon-setting-row" for="subtitle-search-query">
+              <span class="addon-setting-copy"><strong>Title or release</strong><span class="settings-detail">Movie or series name; season and episode are kept from the video.</span></span>
+              <input class="addon-setting-input" id="subtitle-search-query" type="text" value="${esc(search.query)}" placeholder="e.g. The Mentalist S01E07" autocomplete="off" spellcheck="false"${search.busy ? ' disabled' : ''}>
+            </label>
+            <label class="addon-setting-row" for="subtitle-search-language">
+              <span class="addon-setting-copy"><strong>Language</strong><span class="settings-detail">Preferred subtitle language.</span></span>
+              <select class="settings-select" id="subtitle-search-language"${search.busy ? ' disabled' : ''}>${options}</select>
+            </label>
+          </div>
+          ${resultsMarkup}
+          ${emptyMarkup}
+          ${historyMarkup}
+          ${error}
+          <div class="modal-actions">
+            <button class="btn btn-secondary" type="button" data-action="modal-cancel"${search.busy ? ' disabled' : ''}>${results.length ? 'Close' : 'Cancel'}</button>
+            <button class="btn btn-primary" type="button" data-action="run-subtitle-search"${search.busy ? ' disabled' : ''}>${search.busy ? 'Searching…' : 'Search'}</button>
+          </div>
+        </div>
+      </div>`
+  }
+
+  function openSubtitleSearchModal (key) {
+    const entry = state.subtitles[key]
+    if (!entry?.target) return
+    state.subtitleSearch = {
+      key,
+      hint: entry.hint || '',
+      query: entry.onlineLabel || entry.hint || '',
+      language: preferredSubtitleLanguage(),
+      history: subtitleSearchHistory(),
+      results: Array.isArray(entry.online) ? entry.online : [],
+      defaultId: entry.onlineDefaultId || null,
+      resolvedTitle: entry.onlineLabel || '',
+      searched: Boolean(entry.online.length || entry.onlineError),
+      busy: false,
+      error: entry.onlineError || null
+    }
+    state.modal = { title: 'Search subtitles', busy: false, onConfirm: async () => {} }
+    renderSubtitleSearchModal()
+    requestAnimationFrame(() => {
+      els.modalRoot.querySelector('#subtitle-search-query')?.focus()
+    })
+  }
+
+  async function runSubtitleSearch () {
+    const search = state.subtitleSearch
+    if (!search || search.busy) return
+    const queryInput = els.modalRoot.querySelector('#subtitle-search-query')
+    const languageSelect = els.modalRoot.querySelector('#subtitle-search-language')
+    if (queryInput) search.query = queryInput.value
+    if (languageSelect) search.language = languageSelect.value
+    const query = String(search.query || '').trim()
+    if (!query) {
+      search.error = 'Type a title or release name.'
+      renderSubtitleSearchModal()
+      requestAnimationFrame(() => els.modalRoot.querySelector('#subtitle-search-query')?.focus())
+      return
+    }
+    const entry = state.subtitles[search.key]
+    if (!entry?.target) {
+      closeModal()
+      return
+    }
+    const key = search.key
+    const hint = search.hint || ''
+    const language = search.language || preferredSubtitleLanguage()
+    search.history = saveSubtitleSearchHistory(query, language)
+    search.busy = true
+    search.error = null
+    search.results = []
+    search.defaultId = null
+    search.resolvedTitle = ''
+    search.searched = false
+    if (state.modal) state.modal.busy = true
+    renderSubtitleSearchModal()
+    const pending = searchOnlineSubtitles(key, hint, { query, preferredLanguage: language })
+    const generation = entry.onlineGeneration
+    await pending
+    if (state.subtitleSearch !== search) return
+    if (state.subtitles[key]?.target !== entry.target || entry.onlineGeneration !== generation) {
+      closeModal()
+      return
+    }
+    search.busy = false
+    if (state.modal) state.modal.busy = false
+    search.results = Array.isArray(entry.online) ? entry.online : []
+    search.defaultId = entry.onlineDefaultId || null
+    search.resolvedTitle = entry.onlineLabel || ''
+    search.searched = true
+    search.error = entry.onlineError || null
+    renderSubtitleSearchModal()
   }
 
   function localSubtitleMatch (entry, preferred = preferredSubtitleLanguage()) {
@@ -3241,14 +4450,14 @@
   // user's language wins, then a preferred-language embedded track; either
   // local match skips the online search entirely. Any manual choice stops this
   // from happening again for the current playback.
-  function maybeAutoSelectSubtitle (key) {
+  async function maybeAutoSelectSubtitle (key) {
     const entry = state.subtitles[key]
     if (entry.userChosen || entry.autoTried || entry.activeId) return
     const localMatch = localSubtitleMatch(entry)
     const candidate = localMatch?.id || entry.onlineDefaultId
     if (!candidate) return
     entry.autoTried = true
-    changeSubtitle(key, candidate, { auto: true })
+    await changeSubtitle(key, candidate, { auto: true })
   }
 
   const SUBTITLE_POSITION_KEY = 'streami-subtitle-position'
@@ -3393,7 +4602,7 @@
         .replace(/&#0?39;/g, "'")
         .replace(/&nbsp;/g, ' ')
         .trim()
-      if (cueText && end > start) cues.push({ start, end, text: cueText })
+      if (cueText && end > start) cues.push({ start, end, text: cueText, translated: '' })
     }
     return cues.sort((a, b) => a.start - b.start)
   }
@@ -3416,10 +4625,11 @@
     // Positive sync delays subtitles (they were appearing early).
     const time = video.currentTime - subtitleSync(key)
     let text = ''
+    const translate = Boolean(entry.translate) && hasSubtitleTransformAddon()
     for (const cue of entry.cues) {
       if (cue.start > time) break
       if (time <= cue.end) {
-        text = cue.text
+        text = translate ? (cue.translated || cue.text) : cue.text
         break
       }
     }
@@ -3432,6 +4642,7 @@
         updateSubtitleOverlay(key)
       })
     }
+    requestSubtitleTranslations(key)
   }
 
   function attachSubtitleTrack (key, { vtt, label, language }) {
@@ -3444,12 +4655,20 @@
     entry.activeLabel = label || 'subtitle'
     entry.activeLanguage = language || null
     entry.cues = parseVtt(vtt)
+    if (autoTranslateEnabled()) entry.translate = true
     if (androidPlayerActive(key)) api.androidPlayer.selectSubtitle(-1).catch(() => {})
     updateSubtitleOverlay(key)
   }
 
   async function changeSubtitle (key, value, { auto = false } = {}) {
     const entry = state.subtitles[key]
+
+    if (value === '__search__') {
+      renderSubtitleBar(key)
+      openSubtitleSearchModal(key)
+      return
+    }
+
     if (!auto) entry.userChosen = true
 
     if (value === '__open__') {
@@ -4319,9 +5538,15 @@
   async function loadAppSettings () {
     try {
       const settings = await invoke('getAppSettings')
+      state.settings.addonSettings = settings?.addonSettings && typeof settings.addonSettings === 'object' ? settings.addonSettings : {}
       if (els.closeToTray) els.closeToTray.checked = Boolean(settings?.closeToTray)
+      if (els.autoMatchLocal) els.autoMatchLocal.checked = settings?.autoMatchLocal !== false
+      if (els.hardwareTranscode) els.hardwareTranscode.checked = settings?.hardwareTranscode !== false
       if (els.maxDownloads && Number.isInteger(settings?.maxActiveDownloads)) {
         els.maxDownloads.value = String(settings.maxActiveDownloads)
+      }
+      if (els.downloadLimit && Number.isInteger(settings?.downloadLimitKbps)) {
+        els.downloadLimit.value = String(settings.downloadLimitKbps)
       }
     } catch {}
     if (els.subtitleLanguage) els.subtitleLanguage.value = localSetting(SUBTITLE_LANGUAGE_KEY) || ''
@@ -4374,17 +5599,65 @@
       </div>`
   }
 
+  function renderAddonsCard () {
+    if (!addonsAvailable()) {
+      return '<div class="catalog-note"><span>Addons are not available in this build.</span></div>'
+    }
+    const addons = state.addons
+    if (addons.error) {
+      return `<div class="catalog-note is-error">${icon('alert')}<span>${esc(addons.error)}</span><button class="btn btn-secondary btn-sm" type="button" data-action="reload-addons">${icon('retry')}Retry</button></div>`
+    }
+    const items = addons.items || []
+    const rows = items.map((item) => {
+      const hosts = Array.isArray(item.permissions?.network) ? item.permissions.network : []
+      const permissionText = hosts.length ? `Network: ${hosts.join(', ')}` : 'No network access'
+      const summary = addonSettingsSummary(item)
+      const hasSettings = Array.isArray(item.settings) && item.settings.length > 0
+      return `
+        <div class="addon-row">
+          <div class="addon-main">
+            <strong>${esc(item.name)}${item.version ? ` <span class="addon-version">${esc(item.version)}</span>` : ''}</strong>
+            ${item.description ? `<span class="settings-detail">${esc(item.description)}</span>` : ''}
+            <span class="addon-perms">${esc(permissionText)}</span>
+            ${summary ? `<span class="addon-settings-summary">${esc(summary)}</span>` : ''}
+          </div>
+          <div class="addon-actions">
+            ${hasSettings ? `<button class="btn btn-secondary btn-sm" type="button" data-action="addon-settings" data-id="${esc(item.id)}">${icon('settings')}Settings</button>` : ''}
+            <label class="switch" title="Enable addon">
+              <input type="checkbox" data-addon-toggle="${esc(item.id)}" ${item.enabled ? 'checked' : ''}>
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+            <button class="btn btn-danger-ghost btn-sm" type="button" data-action="remove-addon" data-id="${esc(item.id)}">${icon('trash')}Remove</button>
+          </div>
+        </div>`
+    }).join('')
+    return `
+      <div class="addon-list">${items.length ? rows : '<div class="catalog-note"><span>No addons installed.</span></div>'}</div>
+      <div class="settings-actions">
+        <button class="btn btn-secondary btn-sm" type="button" data-action="install-addon">${icon('file-plus')}Install addon</button>
+        <button class="btn btn-quiet btn-sm" type="button" data-action="reload-addons">${icon('retry')}Reload</button>
+      </div>
+      <p class="field-hint">Addons are optional and run sandboxed. Only install addons you trust; network access is limited to the hosts listed in the addon manifest.</p>`
+  }
+
   function renderSettingsView () {
     const settings = state.settings
     settings.dirty = false
     const info = settings.info
 
     if (!info) {
-      els.settingsBody.innerHTML = settings.loading
+      const cacheNote = settings.loading
         ? '<div class="catalog-note"><span class="spinner" aria-hidden="true"></span><span>Reading cache…</span></div>'
         : settings.error
           ? `<div class="catalog-note is-error">${icon('alert')}<span>${esc(settings.error)}</span><button class="btn btn-secondary btn-sm" type="button" data-action="reload-cache-info">${icon('retry')}Retry</button></div>`
           : ''
+      els.settingsBody.innerHTML = `${cacheNote}
+        <div class="settings-grid">
+          <section class="settings-card">
+            <div class="section-head"><h2>Addons</h2><span class="section-meta">${state.addons.loading ? 'Loading…' : ''}</span></div>
+            ${renderAddonsCard()}
+          </section>
+        </div>`
       return
     }
 
@@ -4414,6 +5687,11 @@
             <button class="btn btn-secondary btn-sm" type="button" data-action="clear-cache" data-target="all">Clear all cache</button>
           </div>
           <p class="field-hint">Library files, saved .torrent files and active downloads are never deleted.</p>
+        </section>
+
+        <section class="settings-card">
+          <div class="section-head"><h2>Addons</h2><span class="section-meta">${state.addons.loading ? 'Loading…' : ''}</span></div>
+          ${renderAddonsCard()}
         </section>
 
         <section class="settings-card">
@@ -4646,6 +5924,175 @@
     }
   }
 
+  async function matchLibraryMetadata (id) {
+    if (!id || state.matching.has(id)) return
+    state.matching.add(id)
+    renderLibrary()
+    try {
+      const result = await invoke('matchLibraryMetadata', id)
+      const count = Number(result?.matchedCount) || 1
+      const title = result?.entityTitle || result?.title || 'this item'
+      showToast(count > 1 ? `Matched ${count} items to "${title}".` : `Matched "${title}".`, 'success')
+    } catch (error) {
+      showToast(error?.message || 'Could not match metadata.', 'error')
+    } finally {
+      state.matching.delete(id)
+      renderLibrary()
+    }
+  }
+
+  async function matchAllLibraryMetadata () {
+    if (state.matchingAll) return
+    state.matchingAll = true
+    renderLibrary()
+    try {
+      const result = await invoke('matchUnmatchedLibraryMetadata')
+      const matched = Number(result?.matched) || 0
+      const failed = Number(result?.failed) || 0
+      if (matched === 0 && failed === 0) {
+        showToast('Everything in your Library is already matched.', 'info')
+      } else if (failed > 0) {
+        showToast(
+          `Matched ${plural(matched, 'item')}; ${plural(failed, 'item')} could not be matched.`,
+          matched > 0 ? 'success' : 'error'
+        )
+      } else {
+        showToast(`Matched ${plural(matched, 'item')}.`, 'success')
+      }
+    } catch (error) {
+      showToast(error?.message || 'Could not match Library metadata.', 'error')
+    } finally {
+      state.matchingAll = false
+      renderLibrary()
+    }
+  }
+
+  function renderMetadataMatchModal () {
+    const match = state.metadataMatch
+    if (!match) return
+    const candidates = Array.isArray(match.candidates) ? match.candidates : []
+    let body = ''
+    if (match.loading) {
+      body = '<div class="metadata-match-note"><span class="spinner spinner-xs" aria-hidden="true"></span>Searching for matches…</div>'
+    } else if (match.error) {
+      body = `<div class="metadata-match-note is-error">${esc(match.error)}</div>`
+    } else if (!candidates.length) {
+      body = '<div class="metadata-match-note">No matches found for this file name.</div>'
+    } else {
+      body = `<div class="metadata-match-list">${candidates.map((candidate, index) => {
+        const meta = [
+          candidate.type === 'series' ? 'Series' : 'Movie',
+          candidate.year,
+          candidate.rating ? `★ ${candidate.rating}` : ''
+        ].filter(Boolean).join(' · ')
+        const poster = candidate.poster
+          ? `<img src="${esc(candidate.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+          : icon('film')
+        return `<button class="metadata-candidate${candidate.current ? ' is-current' : ''}" type="button" data-action="choose-metadata-candidate" data-index="${index}"${match.busy ? ' disabled' : ''}>
+          <span class="metadata-candidate-poster">${poster}</span>
+          <span class="metadata-candidate-copy"><strong>${esc(candidate.name)}</strong><span>${esc(meta)}</span></span>
+          ${candidate.current ? '<span class="metadata-candidate-badge">Current</span>' : ''}
+        </button>`
+      }).join('')}</div>`
+    }
+    const clearButton = match.entityId
+      ? `<button class="btn btn-quiet btn-sm modal-clear-cache" type="button" data-action="clear-library-metadata" data-id="${esc(match.id)}"${match.busy ? ' disabled' : ''}>Clear match</button>`
+      : ''
+    const retryButton = match.error
+      ? `<button class="btn btn-secondary btn-sm" type="button" data-action="open-metadata-match" data-id="${esc(match.id)}"${match.busy ? ' disabled' : ''}>${icon('retry')}Retry</button>`
+      : ''
+    els.modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal metadata-match-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-icon is-neutral">${icon('sparkles')}</div>
+          <h2 id="modal-title">Fix match</h2>
+          <p class="metadata-match-file">${esc(match.fileName || match.title || '')}</p>
+          ${body}
+          <div class="modal-actions">
+            ${clearButton}
+            ${retryButton}
+            <button class="btn btn-secondary" type="button" data-action="modal-cancel"${match.busy ? ' disabled' : ''}>Cancel</button>
+          </div>
+        </div>
+      </div>`
+  }
+
+  async function openMetadataMatchModal (id) {
+    if (!id) return
+    const entry = findEntry(id)
+    state.metadataMatch = {
+      id,
+      title: entry?.title || '',
+      fileName: entry?.fileName || '',
+      entityId: entry?.entityId || null,
+      loading: true,
+      busy: false,
+      error: null,
+      candidates: []
+    }
+    state.modal = { title: 'Fix match', busy: false, onConfirm: async () => {} }
+    renderMetadataMatchModal()
+    try {
+      const result = await invoke('libraryMetadataCandidates', id)
+      if (!state.metadataMatch || state.metadataMatch.id !== id) return
+      state.metadataMatch.title = result?.title || state.metadataMatch.title
+      state.metadataMatch.fileName = result?.fileName || state.metadataMatch.fileName
+      state.metadataMatch.entityId = result?.entityId || null
+      state.metadataMatch.candidates = Array.isArray(result?.candidates) ? result.candidates : []
+      state.metadataMatch.loading = false
+      state.metadataMatch.error = null
+      renderMetadataMatchModal()
+    } catch (error) {
+      if (!state.metadataMatch || state.metadataMatch.id !== id) return
+      state.metadataMatch.loading = false
+      state.metadataMatch.error = error?.message || 'Could not search for matches.'
+      renderMetadataMatchModal()
+    }
+  }
+
+  async function chooseMetadataCandidate (index) {
+    const match = state.metadataMatch
+    if (!match || match.busy) return
+    const candidate = match.candidates[Number(index)]
+    if (!candidate) return
+    match.busy = true
+    if (state.modal) state.modal.busy = true
+    renderMetadataMatchModal()
+    try {
+      const result = await invoke('applyLibraryMetadata', match.id, candidate)
+      closeModal()
+      const title = result?.entityTitle || candidate.name || 'this item'
+      showToast(`Matched "${title}".`, 'success')
+    } catch (error) {
+      match.busy = false
+      if (state.modal) state.modal.busy = false
+      renderMetadataMatchModal()
+      showToast(error?.message || 'Could not apply that match.', 'error')
+    }
+  }
+
+  async function clearLibraryMetadata (id) {
+    const match = state.metadataMatch
+    if (match) {
+      if (match.busy) return
+      match.busy = true
+      if (state.modal) state.modal.busy = true
+      renderMetadataMatchModal()
+    }
+    try {
+      const result = await invoke('clearLibraryMetadata', id)
+      closeModal()
+      showToast(`Cleared match for "${result?.title || 'this item'}".`, 'info')
+    } catch (error) {
+      if (match) {
+        match.busy = false
+        if (state.modal) state.modal.busy = false
+        renderMetadataMatchModal()
+      }
+      showToast(error?.message || 'Could not clear the match.', 'error')
+    }
+  }
+
   async function startDownload (hash, indices) {
     try {
       await invoke('downloadFiles', hash, indices)
@@ -4871,6 +6318,28 @@
           }
         }
         break
+      case 'pause-all-downloads':
+        target.disabled = true
+        try {
+          const result = await invoke('pauseAllDownloads')
+          if (result?.paused) showToast(`Paused ${plural(result.paused, 'download')}.`)
+        } catch (error) {
+          showToast(error.message, 'error')
+        } finally {
+          if (target.isConnected) target.disabled = false
+        }
+        break
+      case 'resume-all-downloads':
+        target.disabled = true
+        try {
+          const result = await invoke('resumeAllDownloads')
+          if (result?.resumed) showToast(`Resumed ${plural(result.resumed, 'download')}.`)
+        } catch (error) {
+          showToast(error.message, 'error')
+        } finally {
+          if (target.isConnected) target.disabled = false
+        }
+        break
       case 'move-download':
         if (target.dataset.hash && target.dataset.direction) {
           target.disabled = true
@@ -4909,6 +6378,27 @@
       case 'remove-torrent':
         if (target.dataset.hash) confirmRemoveTorrent(target.dataset.hash)
         break
+      case 'open-torrent-details':
+        if (target.dataset.hash) openTorrentDetailsModal(target.dataset.hash)
+        break
+      case 'copy-torrent-magnet': {
+        const torrent = findTorrent(target.dataset.hash)
+        if (!torrent) break
+        const copied = await copyText(torrentMagnet(torrent))
+        showToast(copied ? 'Magnet link copied.' : 'Could not copy the magnet link.', copied ? 'success' : 'error')
+        break
+      }
+      case 'open-torrent-folder':
+        if (!target.dataset.hash) break
+        try {
+          await invoke('openTorrentFolder', target.dataset.hash)
+        } catch (error) {
+          showToast(error.message, 'error')
+        }
+        break
+      case 'open-media-info':
+        openMediaInfoModal(target.dataset.target === 'local' ? 'local' : 'stream')
+        break
       case 'toggle-files': {
         const hash = target.dataset.hash
         if (!hash) return
@@ -4919,6 +6409,13 @@
           if (torrent?.filesTruncated && !state.fullTorrentFiles.has(hash)) await loadTorrentFiles(hash)
         }
         renderStreamList()
+        break
+      }
+      case 'clear-file-filter': {
+        const hash = target.dataset.hash
+        if (!hash) break
+        updateTorrentFileFilter(hash, '')
+        els.torrentList.querySelector(`[data-file-search="${CSS.escape(hash)}"]`)?.focus()
         break
       }
       case 'toggle-series': {
@@ -4941,6 +6438,33 @@
               result.existing ? 'info' : 'success'
             )
             playLocal(result.id)
+          }
+        } catch (error) {
+          showToast(error.message, 'error')
+        } finally {
+          if (target.isConnected) target.disabled = false
+        }
+        break
+      }
+      case 'add-local-folder': {
+        target.disabled = true
+        try {
+          const result = await invoke('addLocalFolder')
+          if (result?.canceled) break
+          await refreshState()
+          const added = Number(result?.addedCount) || 0
+          const skipped = Number(result?.skippedCount) || 0
+          const failed = Number(result?.failedCount) || 0
+          if (added === 0 && skipped === 0 && failed === 0) {
+            showToast('No video files found in that folder.', 'info')
+          } else if (added === 0 && skipped > 0) {
+            showToast(`All ${plural(skipped, 'video')} were already in your Library.`, 'info')
+          } else if (added > 0 && skipped > 0) {
+            showToast(`Added ${plural(added, 'video')}; skipped ${skipped} already in your Library.`, 'success')
+          } else if (added > 0) {
+            showToast(`Added ${plural(added, 'video')} to your Library.`, 'success')
+          } else {
+            showToast('Could not import videos from that folder.', 'error')
           }
         } catch (error) {
           showToast(error.message, 'error')
@@ -5009,11 +6533,55 @@
       case 'show-in-folder':
         if (target.dataset.id) await showLibraryItemInFolder(target.dataset.id)
         break
+      case 'match-library':
+        if (target.dataset.id) await matchLibraryMetadata(target.dataset.id)
+        break
+      case 'match-all-library':
+        await matchAllLibraryMetadata()
+        break
+      case 'open-metadata-match':
+        if (target.dataset.id) await openMetadataMatchModal(target.dataset.id)
+        break
+      case 'choose-metadata-candidate':
+        await chooseMetadataCandidate(target.dataset.index)
+        break
+      case 'clear-library-metadata':
+        if (target.dataset.id) await clearLibraryMetadata(target.dataset.id)
+        break
       case 'ask-delete-current':
         if (state.localPlayback?.id) askDeleteLibrary(state.localPlayback.id)
         break
       case 'goto-torrent':
         if (target.dataset.hash) await gotoActiveTorrent(target.dataset.hash)
+        break
+      case 'run-subtitle-search':
+        await runSubtitleSearch()
+        break
+      case 'use-subtitle-search': {
+        const search = state.subtitleSearch
+        if (!search || search.busy) break
+        search.query = target.dataset.query || ''
+        search.language = target.dataset.language || preferredSubtitleLanguage()
+        search.error = null
+        renderSubtitleSearchModal()
+        await runSubtitleSearch()
+        break
+      }
+      case 'choose-subtitle-result': {
+        const search = state.subtitleSearch
+        if (!search || search.busy) break
+        const index = Number(target.dataset.index)
+        const track = Array.isArray(search.results) ? search.results[index] : null
+        if (!track) break
+        const key = search.key
+        closeModal()
+        await changeSubtitle(key, track.id)
+        break
+      }
+      case 'clear-subtitle-search-history':
+        setLocalSetting(SUBTITLE_SEARCH_HISTORY_KEY, '[]')
+        if (state.subtitleSearch) state.subtitleSearch.history = []
+        renderSubtitleSearchModal()
         break
       case 'modal-confirm':
         await submitModal()
@@ -5150,9 +6718,96 @@
       case 'reload-cache-info':
         loadCacheInfo()
         break
+      case 'reload-addons':
+        loadAddons()
+        break
+      case 'addon-settings': {
+        const id = target.dataset.id
+        const item = state.addons.items.find((addon) => addon.id === id)
+        if (item) openAddonSettingsModal(item)
+        break
+      }
+      case 'clear-translation-cache': {
+        let removed = 0
+        try {
+          for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+            const key = localStorage.key(index)
+            if (key && key.startsWith(TRANSLATION_CACHE_PREFIX)) {
+              localStorage.removeItem(key)
+              removed += 1
+            }
+          }
+        } catch {}
+        showToast(removed ? 'Translation cache cleared.' : 'Translation cache is already empty.', 'success')
+        break
+      }
+      case 'install-addon': {
+        try {
+          const result = await invoke('installAddon')
+          if (!result?.canceled) {
+            showToast('Addon installed. Review its permissions and enable it.', 'success')
+            await loadAddons()
+          }
+        } catch (error) {
+          showToast(error.message, 'error')
+        }
+        break
+      }
+      case 'remove-addon': {
+        const id = target.dataset.id
+        const item = state.addons.items.find((addon) => addon.id === id)
+        if (!item) break
+        openModal({
+          title: `Remove ${item.name}?`,
+          message: 'The addon will be deleted from Streami. You can install it again later.',
+          confirmLabel: 'Remove',
+          onConfirm: async () => {
+            const items = await invoke('removeAddon', id)
+            state.addons.items = Array.isArray(items) ? items : []
+            await syncActiveAddons()
+            renderSettingsView()
+            showToast('Addon removed.', 'success')
+          }
+        })
+        break
+      }
       case 'set-theme':
         if (target.dataset.theme) applyTheme(target.dataset.theme)
         break
+      case 'toggle-subtitle-translation': {
+        const key = target.dataset.target === 'local' ? 'local' : 'stream'
+        const entry = state.subtitles[key]
+        if (!entry) break
+        if (!hasSubtitleTransformAddon()) {
+          showToast('Install and enable a subtitle addon first.', 'info')
+          break
+        }
+        if (!entry.activeVtt) {
+          showToast('Choose a subtitle first.', 'info')
+          break
+        }
+        entry.translate = !entry.translate
+        entry.translationGeneration = (entry.translationGeneration || 0) + 1
+        entry.translationRequested = new Set()
+        entry.translationInFlight = false
+        entry.translationFailedAt = 0
+        entry.translationErrorShown = false
+        renderSubtitleBar(key)
+        updateSubtitleOverlay(key)
+        break
+      }
+      case 'export-translated-subtitle': {
+        const key = target.dataset.target === 'local' ? 'local' : 'stream'
+        openExportModal(key)
+        break
+      }
+      case 'export-translated-format': {
+        const key = target.dataset.target === 'local' ? 'local' : 'stream'
+        const format = target.dataset.format === 'srt' ? 'srt' : 'vtt'
+        closeModal()
+        await exportTranslatedSubtitle(key, format)
+        break
+      }
       case 'subtitle-tweak': {
         const kind = target.dataset.kind
         const delta = Number(target.dataset.delta) || 0
@@ -5308,6 +6963,16 @@
   }
 
   function bindStaticEvents () {
+    document.querySelectorAll('.resize-handle').forEach((handle) => {
+      handle.addEventListener('mousedown', (event) => {
+        if (event.button !== 0) return
+        const direction = handle.dataset.resize
+        if (!direction || typeof api?.windowStartResize !== 'function') return
+        event.preventDefault()
+        api.windowStartResize(direction)
+      })
+    })
+
     els.addForm.addEventListener('submit', (event) => {
       event.preventDefault()
       addFromInput()
@@ -5361,6 +7026,37 @@
       }
     })
 
+    els.downloadLimit?.addEventListener('change', async () => {
+      try {
+        const settings = await invoke('setAppSettings', { downloadLimitKbps: Number(els.downloadLimit.value) })
+        if (Number.isInteger(settings?.downloadLimitKbps)) els.downloadLimit.value = String(settings.downloadLimitKbps)
+      } catch (error) {
+        showToast(error.message, 'error')
+      }
+    })
+
+    els.autoMatchLocal?.addEventListener('change', async () => {
+      const wanted = els.autoMatchLocal.checked
+      try {
+        const settings = await invoke('setAppSettings', { autoMatchLocal: wanted })
+        els.autoMatchLocal.checked = settings?.autoMatchLocal !== false
+      } catch (error) {
+        els.autoMatchLocal.checked = !wanted
+        showToast(error.message, 'error')
+      }
+    })
+
+    els.hardwareTranscode?.addEventListener('change', async () => {
+      const wanted = els.hardwareTranscode.checked
+      try {
+        const settings = await invoke('setAppSettings', { hardwareTranscode: wanted })
+        els.hardwareTranscode.checked = settings?.hardwareTranscode !== false
+      } catch (error) {
+        els.hardwareTranscode.checked = !wanted
+        showToast(error.message, 'error')
+      }
+    })
+
     els.subtitleLanguage.addEventListener('change', () => setLocalSetting(SUBTITLE_LANGUAGE_KEY, els.subtitleLanguage.value))
     els.subtitleSize.addEventListener('change', () => {
       setLocalSetting(SUBTITLE_SIZE_KEY, els.subtitleSize.value)
@@ -5372,6 +7068,12 @@
     })
     els.rememberVolume.addEventListener('change', () => setLocalSetting(REMEMBER_VOLUME_KEY, els.rememberVolume.checked ? 'on' : 'off'))
 
+    document.addEventListener('input', (event) => {
+      const target = event.target
+      if (!(target instanceof HTMLInputElement) || !target.dataset.fileSearch) return
+      updateTorrentFileFilter(target.dataset.fileSearch, target.value)
+    })
+
     document.addEventListener('change', (event) => {
       const target = event.target
       if (!(target instanceof HTMLSelectElement)) return
@@ -5381,6 +7083,45 @@
       } else if (target.id === 'stream-seeders-filter') {
         state.discover.streamFilters.minSeeders = Number(target.value) || 0
         markDiscoverDirty()
+      }
+    })
+
+    document.addEventListener('change', async (event) => {
+      const target = event.target
+      if (!(target instanceof HTMLInputElement) || !target.matches('[data-addon-toggle]')) return
+      const id = target.dataset.addonToggle
+      const item = state.addons.items.find((addon) => addon.id === id)
+      if (!item) return
+      const enabled = target.checked
+      if (enabled) {
+        const hosts = Array.isArray(item.permissions?.network) ? item.permissions.network : []
+        if (hosts.length) {
+          target.checked = false
+          openModal({
+            title: `Enable ${item.name}?`,
+            message: `This addon will be allowed to contact: ${hosts.join(', ')}. Only enable addons you trust.`,
+            confirmLabel: 'Enable',
+            cancelLabel: 'Cancel',
+            danger: false,
+            onConfirm: async () => {
+              const items = await invoke('setAddonEnabled', id, true)
+              state.addons.items = Array.isArray(items) ? items : []
+              await syncActiveAddons()
+              renderSettingsView()
+              showToast(`${item.name} enabled.`, 'success')
+            }
+          })
+          return
+        }
+      }
+      try {
+        const items = await invoke('setAddonEnabled', id, enabled)
+        state.addons.items = Array.isArray(items) ? items : []
+        await syncActiveAddons()
+        renderSettingsView()
+      } catch (error) {
+        target.checked = !enabled
+        showToast(error.message, 'error')
       }
     })
 
@@ -5412,6 +7153,12 @@
         } else if (!document.fullscreenElement && document.body.classList.contains('is-player-fullscreen')) {
           setFullscreen(false)
         }
+        return
+      }
+
+      if (event.key === 'Enter' && state.subtitleSearch && event.target?.closest?.('.subtitle-search-modal')) {
+        event.preventDefault()
+        runSubtitleSearch()
         return
       }
 
@@ -5617,6 +7364,7 @@
 
   async function init () {
     document.body.dataset.platform = api?.platform || ''
+    if (typeof api?.windowStartResize === 'function') document.body.classList.add('is-frameless')
     loadTheme()
     refreshSubtitleControls()
     bindStaticEvents()
@@ -5687,6 +7435,8 @@
     } finally {
       hideBoot()
     }
+    await loadAppSettings()
+    loadAddons().catch(() => {})
   }
 
   init()

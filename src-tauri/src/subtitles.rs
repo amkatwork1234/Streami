@@ -57,11 +57,13 @@ const LANGUAGE_ALIASES: &[(&str, &str)] = &[
   ("ind", "id"),
   ("may", "ms"),
   ("tha", "th"),
+  ("bur", "my"),
+  ("mya", "my"),
 ];
 
 const LANGUAGE_CODES: &[&str] = &[
   "en", "fr", "de", "es", "it", "pt", "ru", "ja", "ko", "zh", "ar", "hi", "tr", "nl", "pl", "sv",
-  "da", "no", "fi", "cs", "el", "he", "uk", "vi", "id", "ms", "th",
+  "da", "no", "fi", "cs", "el", "he", "uk", "vi", "id", "ms", "th", "my",
 ];
 
 fn language_name(code: &str) -> Option<&'static str> {
@@ -93,6 +95,7 @@ fn language_name(code: &str) -> Option<&'static str> {
     "id" => Some("Indonesian"),
     "ms" => Some("Malay"),
     "th" => Some("Thai"),
+    "my" => Some("Burmese"),
     _ => None,
   }
 }
@@ -432,6 +435,7 @@ pub fn title_candidates(hint: &str) -> TitleCandidates {
 pub struct OnlineSubtitle {
   pub url: String,
   pub file_name: String,
+  pub release_group: String,
   pub language: Option<String>,
   pub label: String,
   pub score: i32,
@@ -441,6 +445,7 @@ pub struct OnlineSubtitle {
 #[serde(rename_all = "camelCase")]
 pub struct OnlineSubtitleOptions {
   pub hint: Option<String>,
+  pub query: Option<String>,
   pub preferred_language: Option<String>,
   pub imdb_id: Option<String>,
   pub imdb_type: Option<String>,
@@ -835,6 +840,25 @@ async fn read_torrent_file(
     bail!("The subtitle file is too large.");
   }
   Ok(buffer)
+}
+
+fn online_search_hint(query: Option<&str>, hint: &str) -> String {
+  match query.map(str::trim).filter(|value| !value.is_empty()) {
+    Some(query) => match library::episode_from_hint(hint) {
+      Some((season, episode)) if library::episode_from_hint(query).is_none() => {
+        format!("{query} S{season:02}E{episode:02}")
+      }
+      _ => query.to_string(),
+    },
+    None => hint.to_string(),
+  }
+}
+
+fn online_scoring_hint(query: Option<&str>, hint: &str) -> String {
+  match query.map(str::trim).filter(|value| !value.is_empty()) {
+    Some(query) => format!("{query} {hint}"),
+    None => hint.to_string(),
+  }
 }
 
 async fn resolve_online_video_id(hint: &str) -> anyhow::Result<Option<ResolvedVideo>> {
@@ -1291,15 +1315,24 @@ impl AppState {
   ) -> anyhow::Result<Value> {
     let target_key = target_key(target).ok_or_else(|| anyhow!("Unknown subtitle source."))?;
     let hint = options.hint.as_deref().unwrap_or("");
+    let query = options
+      .query
+      .as_deref()
+      .map(str::trim)
+      .filter(|value| !value.is_empty());
     let preferred = options
       .preferred_language
       .as_deref()
       .and_then(normalize_language)
       .unwrap_or_else(|| "en".to_string());
-    let preferred_id = options
-      .imdb_id
-      .as_deref()
-      .filter(|id| catalog::is_imdb_id(id));
+    let preferred_id = if query.is_some() {
+      None
+    } else {
+      options
+        .imdb_id
+        .as_deref()
+        .filter(|id| catalog::is_imdb_id(id))
+    };
     let mut resolved: Option<ResolvedVideo> = None;
     if let Some(id) = preferred_id {
       if options.imdb_type.as_deref() != Some("series") {
@@ -1317,7 +1350,8 @@ impl AppState {
       }
     }
     if resolved.is_none() {
-      resolved = resolve_online_video_id(hint).await?;
+      let search_hint = online_search_hint(query, hint);
+      resolved = resolve_online_video_id(&search_hint).await?;
     }
     let Some(resolved) = resolved else {
       lock(&self.online_subtitles).remove(&target_key);
@@ -1336,7 +1370,8 @@ impl AppState {
       .and_then(Value::as_array)
       .cloned()
       .unwrap_or_default();
-    let hint_tokens = tokenize_release(hint);
+    let scoring_hint = online_scoring_hint(query, hint);
+    let hint_tokens = tokenize_release(&scoring_hint);
     let mut results: Vec<OnlineSubtitle> = Vec::new();
     for entry in entries {
       let Some(url) = entry.get("url").and_then(Value::as_str) else {
@@ -1410,6 +1445,7 @@ impl AppState {
       results.push(OnlineSubtitle {
         url: url.to_string(),
         file_name,
+        release_group: release_group.to_string(),
         language,
         label,
         score,
@@ -1436,6 +1472,9 @@ impl AppState {
           "id": format!("online:{index}"),
           "label": item.label,
           "language": item.language,
+          "fileName": item.file_name,
+          "releaseGroup": item.release_group,
+          "score": item.score,
         })
       })
       .collect();
@@ -1511,5 +1550,47 @@ impl AppState {
       }
     }
     Ok(vtt)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn normalizes_burmese_language_codes() {
+    assert_eq!(normalize_language("my").as_deref(), Some("my"));
+    assert_eq!(normalize_language("bur").as_deref(), Some("my"));
+    assert_eq!(normalize_language("mya").as_deref(), Some("my"));
+    assert_eq!(language_label("my").as_deref(), Some("Burmese"));
+  }
+
+  #[test]
+  fn query_override_keeps_episode_from_hint() {
+    assert_eq!(
+      online_search_hint(Some("The Mentalist"), "The.Mentalist.S01E07.1080p.mkv"),
+      "The Mentalist S01E07"
+    );
+    assert_eq!(
+      online_search_hint(Some("The Mentalist S02E03"), "The.Mentalist.S01E07.1080p.mkv"),
+      "The Mentalist S02E03"
+    );
+    assert_eq!(
+      online_search_hint(Some("  "), "The.Mentalist.S01E07.1080p.mkv"),
+      "The.Mentalist.S01E07.1080p.mkv"
+    );
+    assert_eq!(
+      online_search_hint(None, "The.Mentalist.S01E07.1080p.mkv"),
+      "The.Mentalist.S01E07.1080p.mkv"
+    );
+  }
+
+  #[test]
+  fn query_override_combines_scoring_tokens() {
+    assert_eq!(
+      online_scoring_hint(Some("The Mentalist"), "The.Mentalist.S01E07.1080p.mkv"),
+      "The Mentalist The.Mentalist.S01E07.1080p.mkv"
+    );
+    assert_eq!(online_scoring_hint(None, "hint"), "hint");
   }
 }

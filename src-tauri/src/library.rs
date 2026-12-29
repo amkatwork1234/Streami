@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -255,6 +256,14 @@ fn default_max_active_downloads() -> u32 {
   2
 }
 
+fn default_auto_match_local() -> bool {
+  true
+}
+
+fn default_hardware_transcode() -> bool {
+  true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -263,7 +272,17 @@ pub struct AppSettings {
   #[serde(default = "default_max_active_downloads")]
   pub max_active_downloads: u32,
   #[serde(default)]
+  pub download_limit_kbps: u32,
+  #[serde(default = "default_auto_match_local")]
+  pub auto_match_local: bool,
+  #[serde(default = "default_hardware_transcode")]
+  pub hardware_transcode: bool,
+  #[serde(default)]
   pub window_bounds: Option<Value>,
+  #[serde(default)]
+  pub enabled_addons: Vec<String>,
+  #[serde(default)]
+  pub addon_settings: HashMap<String, Value>,
 }
 
 impl Default for AppSettings {
@@ -271,7 +290,12 @@ impl Default for AppSettings {
     Self {
       close_to_tray: false,
       max_active_downloads: default_max_active_downloads(),
+      download_limit_kbps: 0,
+      auto_match_local: default_auto_match_local(),
+      hardware_transcode: default_hardware_transcode(),
       window_bounds: None,
+      enabled_addons: Vec::new(),
+      addon_settings: HashMap::new(),
     }
   }
 }
@@ -363,7 +387,7 @@ pub fn encode_component(value: &str) -> String {
 pub fn parse_episode_name(name: &str) -> Option<(u32, u32)> {
   static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
   let re = RE.get_or_init(|| {
-    regex::Regex::new(r"(?i)(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,2})(?:[^a-z0-9]|$)").unwrap()
+    regex::Regex::new(r"(?i)(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,2})(?:[\s._-]*e\d{1,2})*(?:[^a-z0-9]|$)").unwrap()
   });
   let captures = re.captures(name)?;
   let season = captures.get(1)?.as_str().parse().ok()?;
@@ -390,6 +414,235 @@ pub fn episode_from_hint(name: &str) -> Option<(u32, u32)> {
   let captures = dash_re.captures(&text)?;
   let episode = captures.get(1)?.as_str().parse().ok()?;
   Some((1, episode))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMediaName {
+  pub title: String,
+  pub year: Option<u32>,
+  pub season: Option<u32>,
+  pub episode: Option<u32>,
+}
+
+fn year_matches(text: &str) -> Vec<(usize, usize, u32)> {
+  static YEAR_RE: OnceLock<regex::Regex> = OnceLock::new();
+  let re = YEAR_RE.get_or_init(|| {
+    regex::Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})").unwrap()
+  });
+  let mut matches = Vec::new();
+  for capture in re.captures_iter(text) {
+    let Some(matched) = capture.get(1) else {
+      continue;
+    };
+    let followed_by_digit = text[matched.end()..]
+      .chars()
+      .next()
+      .map(|character| character.is_ascii_digit())
+      .unwrap_or(false);
+    if followed_by_digit {
+      continue;
+    }
+    if let Ok(value) = matched.as_str().parse::<u32>() {
+      matches.push((matched.start(), matched.end(), value));
+    }
+  }
+  matches
+}
+
+fn fold_latin(character: char) -> char {
+  match character {
+    'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+    'ç' => 'c',
+    'è' | 'é' | 'ê' | 'ë' => 'e',
+    'ì' | 'í' | 'î' | 'ï' => 'i',
+    'ñ' => 'n',
+    'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+    'ù' | 'ú' | 'û' | 'ü' => 'u',
+    'ý' | 'ÿ' => 'y',
+    _ => character,
+  }
+}
+
+pub fn normalize_title(value: &str) -> String {
+  static RE: OnceLock<regex::Regex> = OnceLock::new();
+  let cleaned = value.replace(['\'', '’'], "");
+  let lowered = cleaned.to_lowercase();
+  let folded: String = lowered.chars().map(fold_latin).collect();
+  let re = RE.get_or_init(|| regex::Regex::new(r"[^\p{L}\p{N}]+").unwrap());
+  re.replace_all(&folded, " ").trim().to_string()
+}
+
+pub fn title_match_score(wanted: &str, candidate: &str) -> i32 {
+  let wanted = normalize_title(wanted);
+  let candidate = normalize_title(candidate);
+  if wanted.is_empty() || candidate.is_empty() {
+    return 0;
+  }
+  if wanted == candidate {
+    return 60;
+  }
+  let wanted_tokens: Vec<&str> = wanted.split_whitespace().collect();
+  let candidate_tokens: Vec<&str> = candidate.split_whitespace().collect();
+  let contains_tokens = |haystack: &[&str], needle: &[&str]| {
+    !needle.is_empty()
+      && haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+  };
+  if contains_tokens(&candidate_tokens, &wanted_tokens)
+    || contains_tokens(&wanted_tokens, &candidate_tokens)
+  {
+    return 30;
+  }
+  let common = wanted_tokens
+    .iter()
+    .filter(|token| candidate_tokens.contains(token))
+    .count();
+  let max_len = wanted_tokens.len().max(candidate_tokens.len());
+  if common == wanted_tokens.len() && common > 0 {
+    25
+  } else if common == candidate_tokens.len() && common > 0 {
+    20
+  } else if max_len > 0 && common * 10 >= max_len * 6 {
+    15
+  } else {
+    0
+  }
+}
+
+pub fn score_media_candidate(
+  parsed: &ParsedMediaName,
+  candidate_name: &str,
+  candidate_year: &str,
+  candidate_type: &str,
+) -> i32 {
+  let mut score = title_match_score(&parsed.title, candidate_name);
+  if score == 0 {
+    return 0;
+  }
+  if let Some(year) = parsed.year {
+    let candidate_year = candidate_year
+      .trim()
+      .chars()
+      .take(4)
+      .collect::<String>()
+      .parse::<u32>()
+      .ok();
+    if let Some(candidate_year) = candidate_year {
+      if candidate_year == year {
+        score += 40;
+      } else if candidate_year.abs_diff(year) <= 1 {
+        score += 15;
+      } else {
+        score -= 50;
+      }
+    }
+  }
+  let has_episode = parsed.season.is_some() || parsed.episode.is_some();
+  if has_episode {
+    if candidate_type == "series" {
+      score += 15;
+    } else {
+      score -= 10;
+    }
+  } else if candidate_type == "movie" {
+    score += 5;
+  }
+  score
+}
+
+pub fn parse_media_name(file_name: &str) -> ParsedMediaName {
+  static BRACKET_RE: OnceLock<regex::Regex> = OnceLock::new();
+  static TAG_RE: OnceLock<regex::Regex> = OnceLock::new();
+  static EPISODE_RE: OnceLock<regex::Regex> = OnceLock::new();
+  static X_RE: OnceLock<regex::Regex> = OnceLock::new();
+  static DASH_EPISODE_RE: OnceLock<regex::Regex> = OnceLock::new();
+  static LANG_RE: OnceLock<regex::Regex> = OnceLock::new();
+
+  let stem = Path::new(file_name)
+    .file_stem()
+    .and_then(|value| value.to_str())
+    .unwrap_or(file_name);
+  let episode = episode_from_hint(file_name);
+
+  let stem_years = year_matches(stem);
+  let year = if stem_years.len() == 1 && stem_years[0].0 == 0 {
+    None
+  } else {
+    stem_years.last().map(|(_, _, value)| *value)
+  };
+
+  let bracket_re = BRACKET_RE.get_or_init(|| regex::Regex::new(r"[\[(][^\])]*[\])]").unwrap());
+  let mut title = bracket_re.replace_all(stem, " ").to_string();
+  title = title.replace(['.', '_'], " ");
+
+  let tag_re = TAG_RE.get_or_init(|| {
+    regex::Regex::new(
+      r"(?i)(?:^|[^a-z0-9])(?:2160p|1080p|720p|480p|4k|uhd|bluray|blu-ray|brrip|bdrip|web-dl|webrip|hdtv|dvdrip|hdrip|remux|x[\s._-]?264|x[\s._-]?265|h[\s._-]?264|h[\s._-]?265|hevc|av1|av01|xvid|divx|10bit|8bit|hdr|hdr10|sdr|dv|atmos|dts[\s._-]?hd|dd\+?5[\s._-]?1|ddp5[\s._-]?1|aac2[\s._-]?0|dd\+|aac|ac3|eac3|dts|ddp|truehd|flac|mp3|opus|5\.1|7\.1|2\.0)(?:$|[^a-z0-9])",
+    )
+    .unwrap()
+  });
+  if let Some(found) = tag_re.find(&title) {
+    title.truncate(found.start());
+  }
+
+  let episode_re = EPISODE_RE.get_or_init(|| {
+    regex::Regex::new(r"(?i)(?:^|[^a-z0-9])s\d{1,2}(?:[\s._-]*e\d{1,2})*(?:$|[^a-z0-9])").unwrap()
+  });
+  title = episode_re.replace_all(&title, " ").to_string();
+
+  let x_re = X_RE.get_or_init(|| {
+    regex::Regex::new(r"(?i)(?:^|[^0-9])\d{1,2}x\d{1,2}(?:[^0-9]|$)").unwrap()
+  });
+  title = x_re.replace_all(&title, " ").to_string();
+
+  if episode.is_some() {
+    let dash_re = DASH_EPISODE_RE
+      .get_or_init(|| regex::Regex::new(r"(?:^|[\s._-])-\s*\d{1,3}\s*$").unwrap());
+    title = dash_re.replace(&title, " ").to_string();
+  }
+
+  let title_years = year_matches(&title);
+  let remove_year = if title_years.len() == 1 && title_years[0].0 == 0 {
+    None
+  } else {
+    title_years.last().copied()
+  };
+  if let Some((start, end, _)) = remove_year {
+    title.replace_range(start..end, " ");
+  }
+
+  let lang_re = LANG_RE.get_or_init(|| {
+    regex::Regex::new(
+      r"(?i)(?:^|\s)(?:english|chinese|japanese|korean|french|german|spanish|hindi|tamil|telugu|burmese|thai|vietnamese|multi|dual)\s*$",
+    )
+    .unwrap()
+  });
+  loop {
+    let next = lang_re.replace(&title, " ").to_string();
+    if next == title {
+      break;
+    }
+    title = next;
+  }
+
+  let title = title
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .trim_matches(|character: char| !character.is_alphanumeric())
+    .to_string();
+  let title = if title.is_empty() {
+    ffmpeg::display_title(file_name)
+  } else {
+    title
+  };
+  ParsedMediaName {
+    title,
+    year,
+    season: episode.map(|(season, _)| season),
+    episode: episode.map(|(_, episode)| episode),
+  }
 }
 
 pub fn sanitize_file_name(value: &str) -> String {
@@ -492,6 +745,38 @@ pub fn sha1_hex(input: &[u8]) -> String {
   hash.iter().map(|value| format!("{value:08x}")).collect()
 }
 
+pub fn collect_video_files(root: &Path) -> Vec<PathBuf> {
+  let mut files = Vec::new();
+  let mut stack = vec![root.to_path_buf()];
+  while let Some(directory) = stack.pop() {
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+      continue;
+    };
+    let mut children: Vec<PathBuf> = entries
+      .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+      .collect();
+    children.sort();
+    for path in children {
+      let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        continue;
+      };
+      if name.starts_with('.') {
+        continue;
+      }
+      let Ok(file_type) = std::fs::symlink_metadata(&path).map(|metadata| metadata.file_type()) else {
+        continue;
+      };
+      if file_type.is_dir() {
+        stack.push(path);
+      } else if file_type.is_file() && ffmpeg::is_video_file(name) {
+        files.push(path);
+      }
+    }
+  }
+  files.sort();
+  files
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -511,6 +796,112 @@ mod tests {
     assert_eq!(episode_from_hint("Show 1x02.mkv"), Some((1, 2)));
     assert_eq!(episode_from_hint("[Group] Show - 05 [1080p].mkv"), Some((1, 5)));
     assert_eq!(episode_file_name("Test: Show?", 1, 2, ".mp4"), "Test Show S01E02.mp4");
+  }
+
+  #[test]
+  fn parses_media_names() {
+    let parsed = parse_media_name("[Trix] Shingeki no Kyojin S00E07 (OAD1) (BD 1080p AV1) [8D20582B].mkv");
+    assert_eq!(parsed.title, "Shingeki no Kyojin");
+    assert_eq!(parsed.year, None);
+    assert_eq!(parsed.season, Some(0));
+    assert_eq!(parsed.episode, Some(7));
+
+    let parsed = parse_media_name("From.Beijing.With.Love.1994.CHINESE.1080p.BluRay.x264.AAC5.1-[YTS.MX].mp4");
+    assert_eq!(parsed.title, "From Beijing With Love");
+    assert_eq!(parsed.year, Some(1994));
+    assert_eq!(parsed.season, None);
+
+    let parsed = parse_media_name("The.Mentalist.S01E07.1080p.BluRay.x265-KONTRAST.mkv");
+    assert_eq!(parsed.title, "The Mentalist");
+    assert_eq!(parsed.year, None);
+    assert_eq!(parsed.season, Some(1));
+    assert_eq!(parsed.episode, Some(7));
+
+    let parsed = parse_media_name("Mr.Beans.Holiday.2007.1080p.BRrip.x264.GAZ.mp4");
+    assert_eq!(parsed.title, "Mr Beans Holiday");
+    assert_eq!(parsed.year, Some(2007));
+
+    let parsed = parse_media_name("Blade.Runner.2049.2017.1080p.BluRay.x264.mp4");
+    assert_eq!(parsed.title, "Blade Runner 2049");
+    assert_eq!(parsed.year, Some(2017));
+
+    let parsed = parse_media_name("The.English.Patient.1996.1080p.BluRay.x264.mp4");
+    assert_eq!(parsed.title, "The English Patient");
+    assert_eq!(parsed.year, Some(1996));
+
+    let parsed = parse_media_name("1917.1080p.BluRay.x264.mp4");
+    assert_eq!(parsed.title, "1917");
+    assert_eq!(parsed.year, None);
+
+    let parsed = parse_media_name("2001.A.Space.Odyssey.1080p.BluRay.x264.mp4");
+    assert_eq!(parsed.title, "2001 A Space Odyssey");
+    assert_eq!(parsed.year, None);
+
+    let parsed = parse_media_name("Movie.2024.H.264.AAC.mp4");
+    assert_eq!(parsed.title, "Movie");
+    assert_eq!(parsed.year, Some(2024));
+
+    let parsed = parse_media_name("Movie.2024.DDP5.1.H.264.mp4");
+    assert_eq!(parsed.title, "Movie");
+    assert_eq!(parsed.year, Some(2024));
+
+    let parsed = parse_media_name("Show.S01E02E03.1080p.mkv");
+    assert_eq!(parsed.title, "Show");
+    assert_eq!(parsed.season, Some(1));
+    assert_eq!(parsed.episode, Some(2));
+  }
+
+  #[test]
+  fn scores_media_candidates() {
+    let parsed = parse_media_name("The.Mentalist.S01E07.1080p.BluRay.x265-KONTRAST.mkv");
+    assert!(score_media_candidate(&parsed, "The Mentalist", "2008", "series") >= 70);
+    assert!(score_media_candidate(&parsed, "The Mentalist", "2008", "movie") < 70);
+    assert_eq!(score_media_candidate(&parsed, "With", "", "movie"), 0);
+
+    let parsed = parse_media_name("Mr.Beans.Holiday.2007.1080p.BRrip.x264.GAZ.mp4");
+    assert!(score_media_candidate(&parsed, "Mr. Bean's Holiday", "2007", "movie") >= 100);
+    assert!(score_media_candidate(&parsed, "Mr. Bean's Holiday", "1997", "movie") < 50);
+
+    let parsed = parse_media_name("Blade.Runner.2049.2017.1080p.BluRay.x264.mp4");
+    assert!(score_media_candidate(&parsed, "Blade Runner 2049", "2017", "movie") >= 100);
+
+    assert_eq!(normalize_title("Léon: The Professional"), "leon the professional");
+    assert_eq!(title_match_score("流浪地球", "流浪地球"), 60);
+    assert_eq!(title_match_score("Léon: The Professional", "Leon The Professional"), 60);
+  }
+
+  #[test]
+  fn app_settings_default_auto_match_local() {
+    let settings: AppSettings = serde_json::from_str("{}").unwrap();
+    assert!(settings.auto_match_local);
+    assert!(settings.hardware_transcode);
+    assert_eq!(settings.download_limit_kbps, 0);
+    let settings: AppSettings = serde_json::from_str(r#"{"downloadLimitKbps":1024}"#).unwrap();
+    assert_eq!(settings.download_limit_kbps, 1024);
+    let settings: AppSettings = serde_json::from_str(r#"{"autoMatchLocal":false}"#).unwrap();
+    assert!(!settings.auto_match_local);
+    let settings: AppSettings = serde_json::from_str(r#"{"hardwareTranscode":false}"#).unwrap();
+    assert!(!settings.hardware_transcode);
+  }
+
+  #[test]
+  fn collects_video_files_recursively_and_skips_hidden_entries() {
+    let root = std::env::temp_dir().join(format!("streami-folder-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Season 1")).unwrap();
+    std::fs::create_dir_all(root.join(".hidden")).unwrap();
+    std::fs::write(root.join("movie.mp4"), b"video").unwrap();
+    std::fs::write(root.join("Season 1").join("episode.mkv"), b"video").unwrap();
+    std::fs::write(root.join("notes.txt"), b"text").unwrap();
+    std::fs::write(root.join(".hidden").join("secret.mp4"), b"video").unwrap();
+    std::fs::write(root.join(".hidden.mp4"), b"video").unwrap();
+    let files = collect_video_files(&root);
+    let names: Vec<String> = files
+      .iter()
+      .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+      .collect();
+    assert_eq!(names, vec!["episode.mkv".to_string(), "movie.mp4".to_string()]);
+    let _ = std::fs::remove_dir_all(&root);
   }
 
   #[test]

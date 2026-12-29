@@ -1,0 +1,238 @@
+{
+  "format": 1,
+  "id": "subtitle-translate",
+  "name": "Subtitle Translate",
+  "version": "1.1.0",
+  "description": "Live subtitle translation using Google Translate. Configurable target language.",
+  "author": "Streami",
+  "hooks": [
+    "subtitle:transform"
+  ],
+  "permissions": {
+    "network": [
+      "translate.googleapis.com"
+    ]
+  },
+  "settings": [
+    {
+      "key": "targetLanguage",
+      "label": "Translate to",
+      "type": "select",
+      "default": "my",
+      "options": [
+        {
+          "value": "my",
+          "label": "Burmese"
+        },
+        {
+          "value": "en",
+          "label": "English"
+        },
+        {
+          "value": "th",
+          "label": "Thai"
+        },
+        {
+          "value": "zh-CN",
+          "label": "Chinese (Simplified)"
+        },
+        {
+          "value": "zh-TW",
+          "label": "Chinese (Traditional)"
+        },
+        {
+          "value": "ja",
+          "label": "Japanese"
+        },
+        {
+          "value": "ko",
+          "label": "Korean"
+        },
+        {
+          "value": "hi",
+          "label": "Hindi"
+        },
+        {
+          "value": "id",
+          "label": "Indonesian"
+        },
+        {
+          "value": "ms",
+          "label": "Malay"
+        },
+        {
+          "value": "vi",
+          "label": "Vietnamese"
+        },
+        {
+          "value": "fr",
+          "label": "French"
+        },
+        {
+          "value": "de",
+          "label": "German"
+        },
+        {
+          "value": "es",
+          "label": "Spanish"
+        },
+        {
+          "value": "pt",
+          "label": "Portuguese"
+        },
+        {
+          "value": "ru",
+          "label": "Russian"
+        },
+        {
+          "value": "ar",
+          "label": "Arabic"
+        },
+        {
+          "value": "bn",
+          "label": "Bengali"
+        },
+        {
+          "value": "ur",
+          "label": "Urdu"
+        },
+        {
+          "value": "ne",
+          "label": "Nepali"
+        },
+        {
+          "value": "si",
+          "label": "Sinhala"
+        },
+        {
+          "value": "km",
+          "label": "Khmer"
+        },
+        {
+          "value": "lo",
+          "label": "Lao"
+        },
+        {
+          "value": "tl",
+          "label": "Filipino"
+        },
+        {
+          "value": "tr",
+          "label": "Turkish"
+        },
+        {
+          "value": "it",
+          "label": "Italian"
+        },
+        {
+          "value": "nl",
+          "label": "Dutch"
+        },
+        {
+          "value": "pl",
+          "label": "Polish"
+        },
+        {
+          "value": "uk",
+          "label": "Ukrainian"
+        },
+        {
+          "value": "he",
+          "label": "Hebrew"
+        },
+        {
+          "value": "fa",
+          "label": "Persian"
+        }
+      ]
+    },
+    {
+      "key": "sourceLanguage",
+      "label": "Source language",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        {
+          "value": "auto",
+          "label": "Auto-detect"
+        },
+        {
+          "value": "en",
+          "label": "English"
+        },
+        {
+          "value": "ja",
+          "label": "Japanese"
+        },
+        {
+          "value": "ko",
+          "label": "Korean"
+        },
+        {
+          "value": "zh-CN",
+          "label": "Chinese (Simplified)"
+        },
+        {
+          "value": "zh-TW",
+          "label": "Chinese (Traditional)"
+        },
+        {
+          "value": "th",
+          "label": "Thai"
+        },
+        {
+          "value": "my",
+          "label": "Burmese"
+        },
+        {
+          "value": "hi",
+          "label": "Hindi"
+        },
+        {
+          "value": "id",
+          "label": "Indonesian"
+        },
+        {
+          "value": "ms",
+          "label": "Malay"
+        },
+        {
+          "value": "vi",
+          "label": "Vietnamese"
+        },
+        {
+          "value": "fr",
+          "label": "French"
+        },
+        {
+          "value": "de",
+          "label": "German"
+        },
+        {
+          "value": "es",
+          "label": "Spanish"
+        },
+        {
+          "value": "pt",
+          "label": "Portuguese"
+        },
+        {
+          "value": "ru",
+          "label": "Russian"
+        },
+        {
+          "value": "ar",
+          "label": "Arabic"
+        }
+      ]
+    },
+    {
+      "key": "autoTranslate",
+      "label": "Auto-translate when a subtitle is selected",
+      "type": "toggle",
+      "default": false,
+      "description": "Off by default. The translate button still works either way."
+    }
+  ],
+  "code": "(() => {\n  const DEFAULT_TARGET = 'my'\n  const DEFAULT_SOURCE = 'auto'\n  const MAX_BATCH = 24\n  const MAX_CHARS = 3500\n  const MAX_CACHE = 5000\n  const cache = new Map()\n\n  function readSettings (context) {\n    const settings = context && typeof context === 'object' && context.settings && typeof context.settings === 'object' ? context.settings : {}\n    const target = typeof settings.targetLanguage === 'string' && settings.targetLanguage.trim() ? settings.targetLanguage.trim() : DEFAULT_TARGET\n    const source = typeof settings.sourceLanguage === 'string' && settings.sourceLanguage.trim() ? settings.sourceLanguage.trim() : DEFAULT_SOURCE\n    return { target, source }\n  }\n\n  function cacheKey (source, target, text) {\n    return `${source}\\u0000${target}\\u0000${text}`\n  }\n\n  function remember (key, value) {\n    if (cache.size >= MAX_CACHE) {\n      const first = cache.keys().next().value\n      if (first !== undefined) cache.delete(first)\n    }\n    cache.set(key, value)\n  }\n\n  async function translateBatch (texts, { source, target }) {\n    const results = new Array(texts.length).fill('')\n    const pending = []\n    for (let index = 0; index < texts.length; index++) {\n      const text = String(texts[index] || '').trim()\n      if (!text) {\n        results[index] = ''\n        continue\n      }\n      const key = cacheKey(source, target, text)\n      if (cache.has(key)) {\n        results[index] = cache.get(key)\n        continue\n      }\n      pending.push({ index, text, key })\n    }\n\n    for (let start = 0; start < pending.length; start += MAX_BATCH) {\n      const batch = pending.slice(start, start + MAX_BATCH)\n      let chunk = []\n      let chars = 0\n\n      const flush = async () => {\n        if (!chunk.length) return\n        const url = new URL('https://translate.googleapis.com/translate_a/t')\n        url.searchParams.set('client', 'gtx')\n        url.searchParams.set('sl', source)\n        url.searchParams.set('tl', target)\n        for (const item of chunk) url.searchParams.append('q', item.text)\n        const response = await streamiAddon.fetch(url.toString(), { method: 'GET' })\n        if (!response.ok) throw new Error(`Google Translate answered with HTTP ${response.status}.`)\n        const data = JSON.parse(await response.text())\n        if (!Array.isArray(data)) throw new Error('Google Translate sent an unexpected response.')\n        for (let index = 0; index < chunk.length; index++) {\n          const raw = data[index]\n          const translated = Array.isArray(raw) ? raw[0] : raw\n          const value = typeof translated === 'string' ? translated : ''\n          results[chunk[index].index] = value\n          if (value) remember(chunk[index].key, value)\n        }\n        chunk = []\n        chars = 0\n      }\n\n      for (const item of batch) {\n        if (chunk.length && chars + item.text.length > MAX_CHARS) await flush()\n        chunk.push(item)\n        chars += item.text.length\n      }\n      await flush()\n    }\n\n    return results\n  }\n\n  streamiAddon.onTransform(async (cues, context) => {\n    const settings = readSettings(context)\n    const texts = cues.map((cue) => cue.text)\n    const translated = await translateBatch(texts, settings)\n    return cues.map((cue, index) => ({\n      index: cue.index,\n      text: translated[index] || cue.text\n    }))\n  })\n})()\n"
+}

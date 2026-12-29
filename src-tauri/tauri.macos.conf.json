@@ -1,11 +1,18 @@
 {
-  "bundle": {
-    "targets": [
-      "dmg"
-    ],
-    "resources": {
-      "../vendor/ffmpeg/darwin-*/ffmpeg": "vendor/ffmpeg/",
-      "../vendor/ffmpeg/darwin-*/LICENSE": "vendor/ffmpeg/"
-    }
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Streami",
+        "visible": false,
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 640,
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
+      }
+    ]
   }
 }

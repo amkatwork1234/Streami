@@ -42,6 +42,22 @@ query ($id: Int) {
   }
 }"#;
 
+const MATCH_QUERY: &str = r#"
+query ($search: String) {
+  Page(page: 1, perPage: 10) {
+    media(type: ANIME, search: $search, isAdult: false) {
+      id
+      title { romaji english }
+      synonyms
+      startDate { year }
+      coverImage { large medium }
+      averageScore
+      episodes
+      format
+    }
+  }
+}"#;
+
 #[derive(Debug, Default, Deserialize)]
 pub struct AnimeListOptions {
   #[serde(default)]
@@ -303,6 +319,87 @@ async fn resolve_imdb(title: &str, year: Option<i64>, prefer_series: bool) -> Op
   } else {
     None
   }
+}
+
+fn anime_match_score(query: &str, year: Option<u32>, media: &Value) -> i32 {
+  let mut best_title_score = 0;
+  let mut titles: Vec<&str> = Vec::new();
+  for pointer in ["/title/romaji", "/title/english"] {
+    if let Some(value) = media.pointer(pointer).and_then(Value::as_str) {
+      if !value.is_empty() {
+        titles.push(value);
+      }
+    }
+  }
+  if let Some(synonyms) = media.get("synonyms").and_then(Value::as_array) {
+    for synonym in synonyms {
+      if let Some(value) = synonym.as_str() {
+        if !value.is_empty() {
+          titles.push(value);
+        }
+      }
+    }
+  }
+  for title in titles {
+    let score = crate::library::title_match_score(query, title);
+    if score > best_title_score {
+      best_title_score = score;
+    }
+  }
+  if best_title_score == 0 {
+    return 0;
+  }
+  let mut score = best_title_score;
+  if let Some(year) = year {
+    if let Some(candidate_year) = media.pointer("/startDate/year").and_then(Value::as_i64) {
+      let candidate_year = candidate_year as u32;
+      if candidate_year == year {
+        score += 40;
+      } else if candidate_year.abs_diff(year) <= 1 {
+        score += 15;
+      } else {
+        score -= 50;
+      }
+    }
+  }
+  score
+}
+
+async fn search_anime(query: &str) -> Vec<Value> {
+  let text: String = query.trim().chars().take(120).collect();
+  if text.is_empty() {
+    return Vec::new();
+  }
+  let Ok(payload) = graphql(MATCH_QUERY, json!({ "search": text })).await else {
+    return Vec::new();
+  };
+  payload
+    .pointer("/data/Page/media")
+    .and_then(Value::as_array)
+    .cloned()
+    .unwrap_or_default()
+}
+
+pub async fn match_anime(query: &str, year: Option<u32>) -> Option<Value> {
+  let media = search_anime(query).await;
+  let mut best: Option<(i32, Value)> = None;
+  for item in &media {
+    let score = anime_match_score(query, year, item);
+    if score < 25 {
+      continue;
+    }
+    let Some(normalized) = normalize_anime(item) else {
+      continue;
+    };
+    if best
+      .as_ref()
+      .map(|(best_score, _)| score > *best_score)
+      .unwrap_or(true)
+    {
+      best = Some((score, normalized));
+    }
+  }
+  best.map(|(_, value)| value)
 }
 
 fn parse_anilist_id(raw_id: &str) -> Result<i64, String> {

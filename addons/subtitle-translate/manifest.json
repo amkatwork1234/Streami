@@ -1,0 +1,86 @@
+{
+  "format": 1,
+  "id": "subtitle-translate",
+  "name": "Subtitle Translate",
+  "version": "1.1.0",
+  "description": "Live subtitle translation using Google Translate. Configurable target language.",
+  "author": "Streami",
+  "hooks": ["subtitle:transform"],
+  "permissions": {
+    "network": ["translate.googleapis.com"]
+  },
+  "settings": [
+    {
+      "key": "targetLanguage",
+      "label": "Translate to",
+      "type": "select",
+      "default": "my",
+      "options": [
+        { "value": "my", "label": "Burmese" },
+        { "value": "en", "label": "English" },
+        { "value": "th", "label": "Thai" },
+        { "value": "zh-CN", "label": "Chinese (Simplified)" },
+        { "value": "zh-TW", "label": "Chinese (Traditional)" },
+        { "value": "ja", "label": "Japanese" },
+        { "value": "ko", "label": "Korean" },
+        { "value": "hi", "label": "Hindi" },
+        { "value": "id", "label": "Indonesian" },
+        { "value": "ms", "label": "Malay" },
+        { "value": "vi", "label": "Vietnamese" },
+        { "value": "fr", "label": "French" },
+        { "value": "de", "label": "German" },
+        { "value": "es", "label": "Spanish" },
+        { "value": "pt", "label": "Portuguese" },
+        { "value": "ru", "label": "Russian" },
+        { "value": "ar", "label": "Arabic" },
+        { "value": "bn", "label": "Bengali" },
+        { "value": "ur", "label": "Urdu" },
+        { "value": "ne", "label": "Nepali" },
+        { "value": "si", "label": "Sinhala" },
+        { "value": "km", "label": "Khmer" },
+        { "value": "lo", "label": "Lao" },
+        { "value": "tl", "label": "Filipino" },
+        { "value": "tr", "label": "Turkish" },
+        { "value": "it", "label": "Italian" },
+        { "value": "nl", "label": "Dutch" },
+        { "value": "pl", "label": "Polish" },
+        { "value": "uk", "label": "Ukrainian" },
+        { "value": "he", "label": "Hebrew" },
+        { "value": "fa", "label": "Persian" }
+      ]
+    },
+    {
+      "key": "sourceLanguage",
+      "label": "Source language",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "Auto-detect" },
+        { "value": "en", "label": "English" },
+        { "value": "ja", "label": "Japanese" },
+        { "value": "ko", "label": "Korean" },
+        { "value": "zh-CN", "label": "Chinese (Simplified)" },
+        { "value": "zh-TW", "label": "Chinese (Traditional)" },
+        { "value": "th", "label": "Thai" },
+        { "value": "my", "label": "Burmese" },
+        { "value": "hi", "label": "Hindi" },
+        { "value": "id", "label": "Indonesian" },
+        { "value": "ms", "label": "Malay" },
+        { "value": "vi", "label": "Vietnamese" },
+        { "value": "fr", "label": "French" },
+        { "value": "de", "label": "German" },
+        { "value": "es", "label": "Spanish" },
+        { "value": "pt", "label": "Portuguese" },
+        { "value": "ru", "label": "Russian" },
+        { "value": "ar", "label": "Arabic" }
+      ]
+    },
+    {
+      "key": "autoTranslate",
+      "label": "Auto-translate when a subtitle is selected",
+      "type": "toggle",
+      "default": false,
+      "description": "Off by default. The translate button still works either way."
+    }
+  ]
+}
