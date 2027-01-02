@@ -1,7 +1,7 @@
 {
   "name": "streami",
   "productName": "Streami",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Stream torrent videos and save them to watch later.",
   "type": "module",
   "main": "src/main/main.js",

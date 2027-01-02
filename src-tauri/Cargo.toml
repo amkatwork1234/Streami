@@ -1,6 +1,6 @@
 [package]
 name = "streami"
-version = "0.1.1"
+version = "0.1.2"
 description = "Streami desktop app"
 authors = ["Streami"]
 edition = "2021"
