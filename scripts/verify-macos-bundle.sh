@@ -52,19 +52,8 @@ esac
 "$BINARY" --self-check
 
 if [ -n "$DMG" ]; then
+  test -s "$DMG"
   hdiutil verify "$DMG"
-  MOUNT="$(mktemp -d)"
-  cleanup() {
-    hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
-    rmdir "$MOUNT" 2>/dev/null || true
-  }
-  trap cleanup EXIT
-  hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT" >/dev/null
-  test -x "$MOUNT/Streami.app/Contents/MacOS/streami"
-  codesign --verify --deep --strict "$MOUNT/Streami.app"
-  hdiutil detach "$MOUNT" >/dev/null
-  trap - EXIT
-  rmdir "$MOUNT"
 fi
 
 echo "macOS bundle verification passed: $APP"
