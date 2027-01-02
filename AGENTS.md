@@ -77,7 +77,7 @@ for Rust. Linux builds need WebKitGTK 4.1 and the Tauri build dependencies
 | `src-tauri/tauri.conf.json` | Tauri config: version, window, CSP, deep-link plugin, bundle metadata. |
 | `src-tauri/tauri.macos.conf.json` | macOS overlay titlebar, app/DMG targets, minimum macOS version and ad-hoc signing. |
 | `src-tauri/tauri.windows.conf.json` | Windows NSIS bundle target and bundled ffmpeg resource mapping. |
-| `src-tauri/gen/android/` | Generated Android project, including the native `StreamiPlayerPlugin.kt` used by the APK build. |
+| `src-tauri/gen/android/` | Generated Android project, including `MainActivity.kt` (system-bar insets) and the native `StreamiPlayerPlugin.kt` used by the APK build. |
 | `src-tauri/capabilities/default.json` | Tauri capability permissions for the main window. |
 | `scripts/check-versions.mjs` | Verifies package/Cargo/Tauri versions match. |
 | `scripts/generate-update-manifest.mjs` | Builds release `latest.json` from Linux/Windows/macOS updater artifacts and signatures. |
@@ -314,6 +314,9 @@ Environment variables:
   (`view-player`, transient), Library (`view-library`), Watch
   (`view-watch`), Settings (`view-settings`). Playback uses
   `#stream-video` for torrents and `#local-video` for Library Watch.
+  At `max-width: 860px` the sidebar becomes a bottom navigation bar and the
+  main view uses the full width; `MainActivity.kt` pads the content view for
+  Android system bars, display cutouts and the IME.
 - **Playback speed / PiP / controls**: both players have Speed selects
   (0.5x–2x) and PiP buttons; `[` / `]` step speed, `0` resets, `P` toggles
   PiP, F11/double-click toggles fullscreen, Esc exits. Space/arrows/M control
