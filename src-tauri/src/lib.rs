@@ -835,8 +835,70 @@ async fn addon_fetch(
   addons::fetch(state.inner().as_ref(), &addon_id, &url, &method, headers, body).await
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn run_self_check() -> Result<(), Box<dyn std::error::Error>> {
+  let exe = std::env::current_exe()?;
+  let resource_dir = std::env::var_os("STREAMI_RESOURCE_DIR")
+    .map(PathBuf::from)
+    .or_else(|| {
+      #[cfg(target_os = "macos")]
+      {
+        exe
+          .parent()
+          .and_then(|parent| parent.parent())
+          .map(|contents| contents.join("Resources"))
+      }
+      #[cfg(not(target_os = "macos"))]
+      {
+        exe.parent().map(Path::to_path_buf)
+      }
+    });
+  let ffmpeg = ffmpeg::resolve_ffmpeg_path(resource_dir.as_deref())
+    .ok_or("ffmpeg was not found")?;
+  let version = std::process::Command::new(&ffmpeg)
+    .args(["-hide_banner", "-version"])
+    .output()?;
+  if !version.status.success() {
+    return Err(format!("ffmpeg failed: {}", String::from_utf8_lossy(&version.stderr)).into());
+  }
+
+  let temp = std::env::temp_dir().join(format!("streami-self-check-{}", uuid::Uuid::new_v4().simple()));
+  let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+    let state = AppState::new(
+      None,
+      temp.join("data"),
+      temp.join("downloads"),
+      "self-check".to_string(),
+      "http://127.0.0.1:0/self-check".to_string(),
+      Some(ffmpeg.clone()),
+    );
+    let snapshot = state.snapshot();
+    let app_version = snapshot
+      .get("app")
+      .and_then(|app| app.get("version"))
+      .and_then(|value| value.as_str())
+      .unwrap_or_default();
+    if app_version != env!("CARGO_PKG_VERSION") {
+      return Err(format!("unexpected snapshot version: {app_version}").into());
+    }
+    Ok(())
+  })();
+  let _ = std::fs::remove_dir_all(&temp);
+  result?;
+  println!("Streami self-check passed (ffmpeg: {})", ffmpeg.display());
+  Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  #[cfg(not(any(target_os = "android", target_os = "ios")))]
+  if std::env::args().any(|arg| arg == "--self-check") {
+    if let Err(error) = run_self_check() {
+      eprintln!("Streami self-check failed: {error}");
+      std::process::exit(1);
+    }
+    return;
+  }
   let builder = tauri::Builder::default()
     .plugin(tauri_plugin_dialog::init())
     .plugin(player::init());

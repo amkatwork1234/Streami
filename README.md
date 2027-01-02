@@ -95,8 +95,8 @@ builds are produced with `npm run tauri:build` (see
   update; Streami restarts after installing.
 - **macOS**: download the DMG for your Mac (`macos-aarch64` for Apple Silicon,
   `macos-x86_64` for Intel) and drag Streami into Applications. The build is
-  unsigned and not notarized, so on first launch use right-click → Open (or
-  clear quarantine). macOS builds bundle a static ffmpeg and support desktop
+  ad-hoc signed but not notarized, so on first launch use right-click → Open
+  (or clear quarantine). macOS builds bundle a static ffmpeg and support desktop
   auto-update.
 
 Linux is the primary tested desktop platform; macOS builds are produced by the
@@ -188,8 +188,8 @@ translates the active subtitle track on demand; see
   Linux ffmpeg exposes limited hardware encoders; use a system ffmpeg via
   `STREAMI_FFMPEG` for NVENC/QSV/VAAPI/AMF support. macOS uses VideoToolbox
   when available.
-- **macOS will not open**: the build is unsigned and not notarized. Right-click
-  Streami.app → Open, or run
+- **macOS will not open**: the build is ad-hoc signed but not notarized.
+  Right-click Streami.app → Open, or run
   `xattr -dr com.apple.quarantine /Applications/Streami.app`.
 
 ## Build and run it yourself

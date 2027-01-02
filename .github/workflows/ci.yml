@@ -90,6 +90,22 @@ jobs:
         run: cargo check --manifest-path src-tauri/Cargo.toml
       - name: Rust tests
         run: cargo test --lib --manifest-path src-tauri/Cargo.toml
+      - name: Prepare bundled ffmpeg
+        run: |
+          mkdir -p vendor/ffmpeg/darwin-arm64
+          curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-darwin-arm64.gz" | gzip -dc > vendor/ffmpeg/darwin-arm64/ffmpeg
+          chmod +x vendor/ffmpeg/darwin-arm64/ffmpeg
+          curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/darwin-arm64.LICENSE" -o vendor/ffmpeg/darwin-arm64/LICENSE
+          codesign --force --sign - vendor/ffmpeg/darwin-arm64/ffmpeg
+      - name: Build macOS app and DMG
+        run: |
+          npx tauri build --debug --bundles app,dmg             --config '{"bundle":{"resources":{"../vendor/ffmpeg/darwin-arm64/ffmpeg":"vendor/ffmpeg/darwin-arm64/ffmpeg","../vendor/ffmpeg/darwin-arm64/LICENSE":"vendor/ffmpeg/darwin-arm64/LICENSE"}}}'
+      - name: Verify macOS app and DMG
+        run: |
+          VERSION="$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")"
+          APP="$(find src-tauri/target/debug/bundle/macos -maxdepth 1 -name '*.app' -print -quit)"
+          DMG="$(find src-tauri/target/debug/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit)"
+          bash scripts/verify-macos-bundle.sh "$APP" aarch64 "$VERSION" "$DMG" darwin-arm64
 
   android:
     name: Android debug build

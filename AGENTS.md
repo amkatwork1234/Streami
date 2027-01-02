@@ -75,12 +75,13 @@ for Rust. Linux builds need WebKitGTK 4.1 and the Tauri build dependencies
 | `src/renderer/styles.css` | All styles; dark theme. |
 | `src/main/` | Legacy Electron app/service, kept for `npm test` and `npm run test:player`. |
 | `src-tauri/tauri.conf.json` | Tauri config: version, window, CSP, deep-link plugin, bundle metadata. |
-| `src-tauri/tauri.macos.conf.json` | macOS overlay titlebar, app/DMG targets and minimum macOS version. |
+| `src-tauri/tauri.macos.conf.json` | macOS overlay titlebar, app/DMG targets, minimum macOS version and ad-hoc signing. |
 | `src-tauri/tauri.windows.conf.json` | Windows NSIS bundle target and bundled ffmpeg resource mapping. |
 | `src-tauri/gen/android/` | Generated Android project, including the native `StreamiPlayerPlugin.kt` used by the APK build. |
 | `src-tauri/capabilities/default.json` | Tauri capability permissions for the main window. |
 | `scripts/check-versions.mjs` | Verifies package/Cargo/Tauri versions match. |
 | `scripts/generate-update-manifest.mjs` | Builds release `latest.json` from Linux/Windows/macOS updater artifacts and signatures. |
+| `scripts/verify-macos-bundle.sh` | Verifies a macOS `.app`/DMG: Info.plist, ad-hoc signature, architecture, bundled ffmpeg and `--self-check`. |
 | `.github/workflows/ci.yml` | Desktop checks (version alignment, renderer syntax, smoke test, `cargo check`, `cargo test`), macOS checks and Android debug APK build. |
 | `.github/workflows/release.yml` | Tag/manual Linux AppImage, Windows NSIS installer, macOS arm64/Intel DMG and Android arm64 APK release, version/tag validation, checksums, signed updater artifacts and `latest.json`. |
 | `vendor/ffmpeg/linux-x64/` | Bundled static ffmpeg and its `LICENSE`; copied as a Tauri resource. |
@@ -411,6 +412,12 @@ Environment variables:
   service behavior.
 - **Renderer syntax**: `node --check src/renderer/tauri-shim.js` and
   `node --check src/renderer/app.js`.
+- **Desktop self-check**: `./src-tauri/target/debug/streami --self-check`
+  resolves ffmpeg, runs `ffmpeg -version`, initializes `AppState` in a temp
+  dir and checks the snapshot version without opening a window. macOS CI and
+  release jobs run it against the bundled app; they also verify the `.app`
+  Info.plist, ad-hoc signature, architecture, bundled ffmpeg and DMG with
+  `scripts/verify-macos-bundle.sh`.
 - **Legacy Electron smoke**: `npm test` (offline local seeder/tracker).
 - **Legacy Electron playback**: `npm run test:player` (real Electron playback
   test; needs `--no-sandbox` on this machine).
@@ -425,16 +432,18 @@ Environment variables:
   bundled as a Tauri resource. `npm run android:build` builds the Android APK
   from `src-tauri/gen/android/`.
 - `.github/workflows/ci.yml` runs version alignment, renderer syntax, `npm test`,
-  `cargo check` and `cargo test` on pushes/PRs, plus macOS checks (`cargo check`
-  and `cargo test --lib` on `macos-15`) and an Android debug APK build.
+  `cargo check` and `cargo test` on pushes/PRs, plus macOS checks (`cargo check`,
+  `cargo test --lib`, debug app/DMG build and `verify-macos-bundle.sh` on
+  `macos-15`) and an Android debug APK build.
 - `.github/workflows/release.yml` runs for `v*` tags or manual dispatch:
   validates the tag against the app version, builds the Linux AppImage, Windows
   NSIS installer, macOS arm64/Intel DMG and app archive, and Android arm64 APK,
   collects checksums and `latest.json`, and publishes a GitHub Release. The
   Windows job downloads a static ffmpeg into `vendor/ffmpeg/win32-x64/`; the
   macOS jobs download static ffmpeg into `vendor/ffmpeg/darwin-arm64/` and
-  `vendor/ffmpeg/darwin-x64/` and map the arch-specific binary into the app
-  resources via `--config`. Desktop builds require the
+  `vendor/ffmpeg/darwin-x64/`, map the arch-specific binary into the app
+  resources via `--config`, and run `scripts/verify-macos-bundle.sh` against
+  the app and DMG before uploading. Desktop builds require the
   `TAURI_SIGNING_PRIVATE_KEY` / optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
   secrets: Linux, Windows and macOS builds enable `createUpdaterArtifacts`,
   collect their `.sig` files, and `scripts/generate-update-manifest.mjs` creates
@@ -456,7 +465,9 @@ Environment variables:
   builds are ad-hoc signed only (no Apple Developer ID or notarization), so
   Gatekeeper warns on first launch. Local macOS builds need a matching
   `vendor/ffmpeg/darwin-arm64/` or `vendor/ffmpeg/darwin-x64/`, or
-  `STREAMI_FFMPEG` / `ffmpeg` on `PATH`.
+  `STREAMI_FFMPEG` / `ffmpeg` on `PATH`. Hosted macOS CI verifies the bundle
+  and runs the headless `--self-check`; it does not exercise the GUI/WebKit UI,
+  playback or updater flow, which still need a real Mac smoke test.
 - **Codec limits**: unsupported video codecs convert to H.264 720p (CPU-heavy,
   lower resolution); AV1 and other codecs are copied and may still fail on some
   systems. Transcode HTTP routes have no range support; MSE seeking restarts

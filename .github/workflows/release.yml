@@ -231,6 +231,12 @@ jobs:
         run: |
           npx tauri build --target "${{ matrix.target }}" --bundles app,dmg \
             --config '{"bundle":{"createUpdaterArtifacts":true,"resources":{"../vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/ffmpeg":"vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/ffmpeg","../vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/LICENSE":"vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/LICENSE"}}}'
+      - name: Verify macOS app and DMG
+        run: |
+          BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle"
+          APP="$(find "$BUNDLE/macos" -maxdepth 1 -name '*.app' -print -quit)"
+          DMG="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+          bash scripts/verify-macos-bundle.sh "$APP" "${{ matrix.arch }}" "${RELEASE_TAG#v}" "$DMG" "${{ matrix.ffmpeg_dir }}"
       - name: Collect artifacts
         run: |
           mkdir -p dist
@@ -240,6 +246,7 @@ jobs:
             echo "macOS updater artifacts were not produced." >&2
             exit 1
           fi
+          tar -tzf "$APP_TAR" | grep -q 'Streami.app/Contents/_CodeSignature/CodeResources'
           cp "$APP_TAR" "dist/Streami-${RELEASE_TAG}-macos-${{ matrix.arch }}.app.tar.gz"
           cp "${APP_TAR}.sig" "dist/Streami-${RELEASE_TAG}-macos-${{ matrix.arch }}.app.tar.gz.sig"
           DMG="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
