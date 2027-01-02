@@ -75,13 +75,14 @@ for Rust. Linux builds need WebKitGTK 4.1 and the Tauri build dependencies
 | `src/renderer/styles.css` | All styles; dark theme. |
 | `src/main/` | Legacy Electron app/service, kept for `npm test` and `npm run test:player`. |
 | `src-tauri/tauri.conf.json` | Tauri config: version, window, CSP, deep-link plugin, bundle metadata. |
+| `src-tauri/tauri.macos.conf.json` | macOS overlay titlebar, app/DMG targets and minimum macOS version. |
 | `src-tauri/tauri.windows.conf.json` | Windows NSIS bundle target and bundled ffmpeg resource mapping. |
 | `src-tauri/gen/android/` | Generated Android project, including the native `StreamiPlayerPlugin.kt` used by the APK build. |
 | `src-tauri/capabilities/default.json` | Tauri capability permissions for the main window. |
 | `scripts/check-versions.mjs` | Verifies package/Cargo/Tauri versions match. |
-| `scripts/generate-update-manifest.mjs` | Builds release `latest.json` from Linux/Windows updater artifacts and signatures. |
-| `.github/workflows/ci.yml` | Desktop checks (version alignment, renderer syntax, smoke test, `cargo check`, `cargo test`) and Android debug APK build. |
-| `.github/workflows/release.yml` | Tag/manual Linux AppImage, Windows NSIS installer and Android arm64 APK release, version/tag validation, checksums, signed updater artifacts and `latest.json`. |
+| `scripts/generate-update-manifest.mjs` | Builds release `latest.json` from Linux/Windows/macOS updater artifacts and signatures. |
+| `.github/workflows/ci.yml` | Desktop checks (version alignment, renderer syntax, smoke test, `cargo check`, `cargo test`), macOS checks and Android debug APK build. |
+| `.github/workflows/release.yml` | Tag/manual Linux AppImage, Windows NSIS installer, macOS arm64/Intel DMG and Android arm64 APK release, version/tag validation, checksums, signed updater artifacts and `latest.json`. |
 | `vendor/ffmpeg/linux-x64/` | Bundled static ffmpeg and its `LICENSE`; copied as a Tauri resource. |
 | `addons/` | Optional addon packages and build script; default build ships no enabled addon. |
 | `test/smoke.mjs` | Legacy Electron service smoke test (`npm test`). |
@@ -359,8 +360,10 @@ Environment variables:
    software fallback. The bundled Linux ffmpeg exposes limited hardware
    encoders; system ffmpeg via `STREAMI_FFMPEG` is needed for NVENC/QSV/VAAPI/AMF.
 8. **ffmpeg packaging**: do not remove the Tauri resource setup or
-   `vendor/ffmpeg/linux-x64/` lookup. ffmpeg must sit outside the app bundle
-   archive so it can be executed in packaged builds.
+   `vendor/ffmpeg/<platform>-<arch>/` lookup. ffmpeg must sit outside the app
+   bundle archive so it can be executed in packaged builds. Linux ships
+   `linux-x64/`; Windows and macOS download their binary into
+   `win32-x64/` and `darwin-arm64/` / `darwin-x64/` during release builds.
 9. **Version alignment**: `package.json`, `src-tauri/Cargo.toml` and
    `src-tauri/tauri.conf.json` must match; `npm run check:versions` and CI
    enforce it. Release tags must match the version (`v0.1.0` for `0.1.0`).
@@ -422,30 +425,38 @@ Environment variables:
   bundled as a Tauri resource. `npm run android:build` builds the Android APK
   from `src-tauri/gen/android/`.
 - `.github/workflows/ci.yml` runs version alignment, renderer syntax, `npm test`,
-  `cargo check` and `cargo test` on pushes/PRs, plus an Android debug APK build.
+  `cargo check` and `cargo test` on pushes/PRs, plus macOS checks (`cargo check`
+  and `cargo test --lib` on `macos-15`) and an Android debug APK build.
 - `.github/workflows/release.yml` runs for `v*` tags or manual dispatch:
   validates the tag against the app version, builds the Linux AppImage, Windows
-  NSIS installer and Android arm64 APK, collects checksums and `latest.json`,
-  and publishes a GitHub Release. The Windows job downloads a static ffmpeg into
-  `vendor/ffmpeg/win32-x64/` before building. Desktop builds require the
+  NSIS installer, macOS arm64/Intel DMG and app archive, and Android arm64 APK,
+  collects checksums and `latest.json`, and publishes a GitHub Release. The
+  Windows job downloads a static ffmpeg into `vendor/ffmpeg/win32-x64/`; the
+  macOS jobs download static ffmpeg into `vendor/ffmpeg/darwin-arm64/` and
+  `vendor/ffmpeg/darwin-x64/` and map the arch-specific binary into the app
+  resources via `--config`. Desktop builds require the
   `TAURI_SIGNING_PRIVATE_KEY` / optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-  secrets: Linux and Windows builds enable `createUpdaterArtifacts`, collect
-  their `.sig` files, and `scripts/generate-update-manifest.mjs` creates
-  `latest.json` for the GitHub `latest` endpoint. The workflow fails if the
-  signing key is missing. Android signing uses `ANDROID_KEYSTORE_BASE64`,
-  `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
-  `ANDROID_KEY_PASSWORD` when configured; otherwise the APK is unsigned.
+  secrets: Linux, Windows and macOS builds enable `createUpdaterArtifacts`,
+  collect their `.sig` files, and `scripts/generate-update-manifest.mjs` creates
+  `latest.json` for the GitHub `latest` endpoint with `linux-x86_64`,
+  `windows-x86_64`, `darwin-aarch64` and `darwin-x86_64` entries. The workflow
+  fails if the signing key is missing. Android signing uses
+  `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`
+  and `ANDROID_KEY_PASSWORD` when configured; otherwise the APK is unsigned.
   Android updates are installed from a new APK (no in-app updater).
 - Git: remote `origin` is `git@github.com:amkatwork1234/Streami.git`, branch
   `main`. Only commit or push when the user asks.
 
 ## Known issues / limitations
 
-- **Windows/macOS/Android packaging**: Windows NSIS and Android arm64 APK jobs
-  are configured in the release workflow but have not been verified on this
-  Linux machine. Windows downloads ffmpeg at build time; macOS is not built by
-  the release workflow. Other platforms need `STREAMI_FFMPEG` or `ffmpeg` on
-  `PATH` if no bundled binary is present.
+- **Windows/macOS/Android packaging**: Windows NSIS, macOS arm64/Intel and
+  Android arm64 APK jobs are configured in the release workflow but have not
+  been verified on this Linux machine. Windows downloads ffmpeg at build time;
+  macOS downloads static ffmpeg for each architecture at build time. macOS
+  builds are ad-hoc signed only (no Apple Developer ID or notarization), so
+  Gatekeeper warns on first launch. Local macOS builds need a matching
+  `vendor/ffmpeg/darwin-arm64/` or `vendor/ffmpeg/darwin-x64/`, or
+  `STREAMI_FFMPEG` / `ffmpeg` on `PATH`.
 - **Codec limits**: unsupported video codecs convert to H.264 720p (CPU-heavy,
   lower resolution); AV1 and other codecs are copied and may still fail on some
   systems. Transcode HTTP routes have no range support; MSE seeking restarts

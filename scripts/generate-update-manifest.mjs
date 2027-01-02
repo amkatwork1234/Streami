@@ -62,6 +62,11 @@ try {
   const windowsArtifact = `Streami-${tag}-windows-x64-setup.exe`
   const windows = platformEntry(windowsArtifact, `${windowsArtifact}.sig`)
 
+  const macosArmArtifact = `Streami-${tag}-macos-aarch64.app.tar.gz`
+  const macosArm = platformEntry(macosArmArtifact, `${macosArmArtifact}.sig`)
+  const macosIntelArtifact = `Streami-${tag}-macos-x86_64.app.tar.gz`
+  const macosIntel = platformEntry(macosIntelArtifact, `${macosIntelArtifact}.sig`)
+
   const manifest = {
     version,
     notes: process.env.RELEASE_NOTES || `See the Streami ${tag} release page for details.`,
@@ -69,6 +74,8 @@ try {
     platforms: {
       'linux-x86_64': linux,
       'windows-x86_64': windows,
+      'darwin-aarch64': macosArm,
+      'darwin-x86_64': macosIntel,
     },
   }
   fs.mkdirSync(dir, { recursive: true })

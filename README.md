@@ -90,13 +90,17 @@ builds are produced with `npm run tauri:build` (see
 - **Android**: install the `Streami-*-android-arm64.apk` (signed when the
   Android keystore secrets are configured, otherwise unsigned). Android
   updates are installed from a new APK.
-- **Desktop updates**: Linux and Windows builds check the latest GitHub Release
+- **Desktop updates**: Linux, Windows and macOS builds check the latest GitHub Release
   manifest. Open **Settings → Updates** to check, download and install a signed
   update; Streami restarts after installing.
-- **macOS**: Tauri bundle targets are configured, but macOS is not built by the
-  release workflow and has not been verified.
+- **macOS**: download the DMG for your Mac (`macos-aarch64` for Apple Silicon,
+  `macos-x86_64` for Intel) and drag Streami into Applications. The build is
+  unsigned and not notarized, so on first launch use right-click → Open (or
+  clear quarantine). macOS builds bundle a static ffmpeg and support desktop
+  auto-update.
 
-Linux is the tested desktop platform.
+Linux is the primary tested desktop platform; macOS builds are produced by the
+release workflow but have not been run locally on this Linux machine.
 
 ## First steps
 
@@ -182,7 +186,11 @@ translates the active subtitle track on demand; see
 - **Hardware transcoding**: enable it in Settings; Streami probes the available
   encoder and falls back to software if hardware encoding fails. The bundled
   Linux ffmpeg exposes limited hardware encoders; use a system ffmpeg via
-  `STREAMI_FFMPEG` for NVENC/QSV/VAAPI/AMF support.
+  `STREAMI_FFMPEG` for NVENC/QSV/VAAPI/AMF support. macOS uses VideoToolbox
+  when available.
+- **macOS will not open**: the build is unsigned and not notarized. Right-click
+  Streami.app → Open, or run
+  `xattr -dr com.apple.quarantine /Applications/Streami.app`.
 
 ## Build and run it yourself
 
@@ -191,6 +199,8 @@ translates the active subtitle track on demand; see
 - Node 22+ and Rust (stable)
 - Linux: WebKitGTK 4.1 and Tauri build dependencies, for example on Ubuntu:
   `sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils`
+- macOS: Xcode Command Line Tools. Local macOS builds need `ffmpeg` on `PATH`
+  or `STREAMI_FFMPEG`; release builds download and bundle a static ffmpeg.
 - Install JS dependencies with `npm install` (or `bun install`; the committed
   lockfile is `bun.lock`).
 
@@ -232,22 +242,25 @@ Tauri backend is covered by `cargo test`.
 ### Releases
 
 `.github/workflows/ci.yml` runs version checks, renderer syntax checks, the
-smoke test, `cargo check` and `cargo test` on pushes and pull requests, plus an
-Android debug APK build.
+smoke test, `cargo check` and `cargo test` on pushes and pull requests, plus
+macOS checks and an Android debug APK build.
 `.github/workflows/release.yml` builds the Linux AppImage, Windows NSIS
-installer and Android arm64 APK for tags matching `v*` (for example
-`v0.1.0`), verifies that the tag matches the app version, and publishes a
-GitHub Release with checksums and `latest.json`. The Windows job downloads a
-static ffmpeg into `vendor/ffmpeg/win32-x64/` before building.
+installer, macOS DMG/app archive (Apple Silicon and Intel) and Android arm64
+APK for tags matching `v*` (for example `v0.1.0`), verifies that the tag
+matches the app version, and publishes a GitHub Release with checksums and
+`latest.json`. The Windows job downloads a static ffmpeg into
+`vendor/ffmpeg/win32-x64/`; the macOS jobs download static ffmpeg builds into
+`vendor/ffmpeg/darwin-arm64/` and `vendor/ffmpeg/darwin-x64/` before building.
 
 Desktop auto-update requires the `TAURI_SIGNING_PRIVATE_KEY` repository secret
 (the matching public key is in `src-tauri/tauri.conf.json`; set
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` too if the key has a password). The Linux
-and Windows jobs sign their updater artifacts, and the release job runs
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` too if the key has a password). The Linux,
+Windows and macOS jobs sign their updater artifacts, and the release job runs
 `scripts/generate-update-manifest.mjs` to build `latest.json` from the
-signatures. Without the signing secret the release workflow fails rather than
-publishing an unsigned update manifest. Android updates are installed from the
-APK.
+signatures for `linux-x86_64`, `windows-x86_64`, `darwin-aarch64` and
+`darwin-x86_64`. Without the signing secret the release workflow fails rather
+than publishing an unsigned update manifest. Android updates are installed from
+the APK.
 
 All three version files (`package.json`, `src-tauri/Cargo.toml` and
 `src-tauri/tauri.conf.json`) must stay in sync; `npm run check:versions`

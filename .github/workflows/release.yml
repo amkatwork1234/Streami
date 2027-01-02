@@ -166,6 +166,94 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: aarch64
+            ffmpeg_asset: ffmpeg-darwin-arm64.gz
+            ffmpeg_license: darwin-arm64.LICENSE
+            ffmpeg_dir: darwin-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+            ffmpeg_asset: ffmpeg-darwin-x64.gz
+            ffmpeg_license: darwin-x64.LICENSE
+            ffmpeg_dir: darwin-x64
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Check version alignment
+        run: |
+          node scripts/check-versions.mjs
+          VERSION="$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")"
+          if [ "${RELEASE_TAG#v}" != "$VERSION" ]; then
+            echo "Release tag ${RELEASE_TAG} does not match app version ${VERSION}." >&2
+            exit 1
+          fi
+      - name: Require updater signing key
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY secret is required to sign updater artifacts." >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: macos-${{ matrix.arch }}-release
+      - name: Install JS dependencies
+        run: npm install --no-package-lock
+      - name: Prepare bundled ffmpeg
+        run: |
+          mkdir -p "vendor/ffmpeg/${{ matrix.ffmpeg_dir }}"
+          curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/${{ matrix.ffmpeg_asset }}" | gzip -dc > "vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/ffmpeg"
+          chmod +x "vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/ffmpeg"
+          curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/${{ matrix.ffmpeg_license }}" -o "vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/LICENSE"
+          file "vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/ffmpeg"
+          codesign --force --sign - "vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/ffmpeg"
+      - name: Build macOS app and DMG
+        run: |
+          npx tauri build --target "${{ matrix.target }}" --bundles app,dmg \
+            --config '{"bundle":{"createUpdaterArtifacts":true,"resources":{"../vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/ffmpeg":"vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/ffmpeg","../vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/LICENSE":"vendor/ffmpeg/${{ matrix.ffmpeg_dir }}/LICENSE"}}}'
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle"
+          APP_TAR="$(find "$BUNDLE/macos" -maxdepth 1 -name '*.app.tar.gz' -print -quit)"
+          if [ -z "$APP_TAR" ] || [ ! -f "${APP_TAR}.sig" ]; then
+            echo "macOS updater artifacts were not produced." >&2
+            exit 1
+          fi
+          cp "$APP_TAR" "dist/Streami-${RELEASE_TAG}-macos-${{ matrix.arch }}.app.tar.gz"
+          cp "${APP_TAR}.sig" "dist/Streami-${RELEASE_TAG}-macos-${{ matrix.arch }}.app.tar.gz.sig"
+          DMG="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
+          if [ -z "$DMG" ]; then
+            echo "macOS DMG was not produced." >&2
+            exit 1
+          fi
+          cp "$DMG" "dist/Streami-${RELEASE_TAG}-macos-${{ matrix.arch }}.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
   android:
     name: Android arm64 APK
     runs-on: ubuntu-latest
@@ -239,7 +327,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [linux, windows, android]
+    needs: [linux, windows, macos, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

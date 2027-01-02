@@ -63,6 +63,34 @@ jobs:
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+  macos:
+    name: macOS checks
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Check version alignment
+        run: node scripts/check-versions.mjs
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: macos
+      - name: Install JS dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: npm install --no-package-lock
+      - name: Check renderer syntax
+        run: |
+          node --check src/renderer/tauri-shim.js
+          node --check src/renderer/app.js
+      - name: Rust check
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Rust tests
+        run: cargo test --lib --manifest-path src-tauri/Cargo.toml
+
   android:
     name: Android debug build
     runs-on: ubuntu-latest
